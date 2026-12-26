@@ -67,3 +67,11 @@ fn finds_the_preview_inside_a_photo() {
     assert!(rough.data[0] > 150 && rough.data[2] < 90);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn reads_a_real_video() {
+    let p = meta::read(Path::new("tests/files/clip.mp4"), 1, 0);
+    assert!(p.is_video());
+    assert_eq!((p.w, p.h), (640, 360));
+    assert!(p.taken.is_some());
+}

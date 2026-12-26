@@ -18,6 +18,17 @@ drag 98 5 98 60
 wait 1200
 state year-bar
 shot shots/3-year-bar.png
+key Home
+wait 1200
+shot shots/5-video.png
+key L
+key Delete
+wait 300
+state asked
+key Enter
+wait 1500
+state deleted
+shot shots/6-deleted.png
 import card
 wait 400
 shot shots/4-import.png

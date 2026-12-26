@@ -614,38 +614,42 @@ impl App {
             return;
         };
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.label(
-                RichText::new("Copy new photos and videos?")
-                    .size(17.0)
-                    .color(TEXT),
-            );
-            ui.add_space(6.0);
-            for (what, path) in [("From", &from), ("To", &into)] {
-                let line = format!("{what}: {}", display(&path.to_string_lossy()));
-                ui.add(egui::Label::new(RichText::new(line).color(TEXT)).truncate());
-            }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "They are sorted into folders by month. Photos you already have are \
+        egui::Modal::new(egui::Id::unique("import"))
+            .frame(dialog())
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new("Copy new photos and videos?")
+                        .size(17.0)
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                for (what, path) in [("From", &from), ("To", &into)] {
+                    let line = format!("{what}: {}", display(&path.to_string_lossy()));
+                    ui.add(egui::Label::new(RichText::new(line).color(TEXT)).truncate());
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "They are sorted into folders by month. Photos you already have are \
                      skipped, and nothing is deleted from the card.",
-                )
-                .color(DIM),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
+                    )
+                    .color(DIM),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
             });
-        });
         if pressed(ctx, &[Key::Escape]).is_some() {
             answer = Some(false);
+        } else if pressed(ctx, &[Key::Enter]).is_some() {
+            answer = Some(true);
         }
         let Some(yes) = answer else { return };
         self.ask_import = None;
@@ -676,9 +680,9 @@ impl App {
         match i.result.try_recv() {
             Ok(Ok(r)) => {
                 let mut s = match r.copied {
-                    0 => "No new photos found".to_owned(),
-                    1 => "Copied 1 new photo".to_owned(),
-                    n => format!("Copied {} new photos", thousands(n)),
+                    0 => "Nothing new to copy".to_owned(),
+                    1 => "Copied 1 new file".to_owned(),
+                    n => format!("Copied {} new files", thousands(n)),
                 };
                 if r.known > 0 {
                     s += &format!(", {} were here already", thousands(r.known));
@@ -1320,26 +1324,28 @@ impl App {
             "Trash"
         };
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("delete")).show(ctx, |ui| {
-            ui.set_width(330.0);
-            ui.label(
-                RichText::new(format!("Move this photo to the {bin}?"))
-                    .size(17.0)
-                    .color(TEXT),
-            );
-            ui.add_space(4.0);
-            let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
-            ui.add(egui::Label::new(RichText::new(name).color(DIM)).truncate());
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button(format!("Move to {bin}")).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
+        egui::Modal::new(egui::Id::unique("delete"))
+            .frame(dialog())
+            .show(ctx, |ui| {
+                ui.set_width(330.0);
+                ui.label(
+                    RichText::new(format!("Move this photo to the {bin}?"))
+                        .size(17.0)
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
+                ui.add(egui::Label::new(RichText::new(name).color(DIM)).truncate());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button(format!("Move to {bin}")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
             });
-        });
         // Read after the frame that opened the question, so one key press cannot do both.
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             answer = Some(false);
@@ -1395,7 +1401,9 @@ impl App {
                     .fill(Color32::from_rgb(52, 48, 44))
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(16, 10))
-                    .show(ui, |ui| ui.label(RichText::new(s).color(TEXT)));
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(s).color(TEXT)).extend())
+                    });
             });
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -1568,6 +1576,13 @@ fn display(name: &str) -> String {
     words.concat()
 }
 
+fn dialog() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(10.0)
+        .inner_margin(20.0)
+}
+
 fn turned(s: egui::Vec2, turns: u8) -> egui::Vec2 {
     if turns % 2 == 1 { vec2(s.y, s.x) } else { s }
 }
@@ -1596,7 +1611,7 @@ fn thousands(n: usize) -> String {
     let d = n.to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

@@ -24,10 +24,14 @@ jobs:
         run: |
           mkdir -p shots card
           cargo run --locked --example testdata -- photos 300
-          cp tests/files/*.heic photos/Phone/
+          cp tests/files/*.heic tests/files/*.mp4 photos/Phone/
           cargo run --locked --features probe -- --data data photos 2>&1 | tee shots/log.txt
-          grep -q 'photos=301 ' shots/log.txt
+          grep -q 'photos=302 ' shots/log.txt
           grep -q 'opened: .* open=Some' shots/log.txt
+          grep -q 'deleted: photos=301 ' shots/log.txt
+          # Moved, not erased: the photo has to be in the Recycle Bin.
+          powershell -Command '((New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object Name); exit ((New-Object -ComObject Shell.Application).Namespace(10).Items().Count -eq 0)' | tee shots/recycle-bin.txt
+          test -s shots/recycle-bin.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

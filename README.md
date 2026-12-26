@@ -1,22 +1,28 @@
+<img src="assets/icon.png" width="72" align="left" alt="">
+
 # RustyPhotos
 
 All your photos on this computer, by date. No cloud, no account, no OneDrive.
 
-> Early version. It works, but there is no installer yet.
+![The gallery: photos grouped by month, folders on the left, years on the right](assets/screenshot.jpg)
+
+> Early version for Windows 10 and 11 and Linux. Please [report](https://github.com/chihabMe/rustyphotos/issues) what breaks on your computer.
 
 ## What it does
 
-- Shows every photo in your folders on one page, grouped by month
+- Shows every photo and video in your folders on one page, grouped by month
 - Year bar on the right: drag it to jump through the years
-- Click a photo to open it, scroll to zoom, drag to move
-- Slideshow
-- Sort by date taken or date modified
+- Opens iPhone photos (HEIC) without buying or installing anything
+- Imports new photos from a memory card or phone folder, sorted by month. It skips what you already have and never deletes anything from the card
+- Zoom, rotate the view, slideshow
+- Sorts by date taken or date modified
 - Moves photos to the Recycle Bin / Trash, and only after asking
 - Skips damaged files instead of crashing
 
 RustyPhotos never changes your photo files, and it has no code that connects to the internet.
 
-Opens JPEG, PNG, WebP, GIF (first frame), BMP, TIFF and ICO.
+Opens JPEG, HEIC, PNG, WebP, GIF (first frame), BMP, TIFF and ICO. Videos appear in the gallery and
+play in your usual video player.
 
 ## Keys
 
@@ -36,7 +42,14 @@ Opens JPEG, PNG, WebP, GIF (first frame), BMP, TIFF and ICO.
 | `+` `-` `0` `1` | Zoom in, out, fit, actual size |
 | `R` / `Shift+R` | Rotate the view |
 | `F` | Full screen |
+| `Enter` | Play a video |
 | `Esc` or `Q` | Back |
+
+## Get it
+
+The [releases page](https://github.com/chihabMe/rustyphotos/releases) has a Windows installer, a single
+`rustyphotos.exe` that runs without installing, and a Linux build. Windows may warn that the publisher is
+unknown, because the program is not signed yet.
 
 ## Build it
 
@@ -57,7 +70,10 @@ rustyphotos --data FOLDER   keep settings and previews in FOLDER (portable)
 
 ## Not there yet
 
-HEIC (iPhone photos), videos, importing from a phone or SD card, and a Windows installer.
+- Raw photos (they are imported, but not shown)
+- Phones connected by cable that do not appear as a drive or folder
+- Videos show a picture on Linux only when `ffmpeg` is installed
+- Search, albums and editing
 
 ## License
 
