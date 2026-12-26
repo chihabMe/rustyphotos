@@ -1,4 +1,4 @@
-//! What to show: everything, only videos, or one folder.
+//! What to show: everything, a page, an album or a folder.
 
 use super::*;
 
@@ -87,20 +87,24 @@ impl App {
         let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(list));
         let mut choose = None;
         let mut remove = None;
+        let mut drop_album = None;
+        let mut add_folder = false;
         {
             let ui = &mut ui2;
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (videos, c, name) in [
-                (false, icon::PHOTOS, "All photos"),
-                (true, icon::VIDEOS, "Videos"),
+            let love = self.library.favorites.len();
+            let page = |s: &Shown, w: &Shown| {
+                s == w || matches!(s, Shown::Set { from, .. } if **from == *w)
+            };
+            for (what, c, name, count) in [
+                (Shown::All, icon::PHOTOS, "All photos", self.photos.len()),
+                (Shown::Favorites, icon::HEART, "Favorites", love),
+                (Shown::Videos, icon::VIDEOS, "Videos", self.video_count),
+                (Shown::Moments, icon::MOMENTS, "Moments", 0),
+                (Shown::People, icon::PEOPLE, "People", self.someone.len()),
             ] {
-                let count = if videos {
-                    self.video_count
-                } else {
-                    self.photos.len()
-                };
-                let on = self.filter.is_none() && self.videos == videos;
-                if videos && count == 0 && !on {
+                let on = page(&self.shown, &what);
+                if what == Shown::Videos && count == 0 && !on {
                     continue;
                 }
                 let row = RowOf {
@@ -112,31 +116,49 @@ impl App {
                     kids: None,
                     removable: false,
                 };
-                if side_row(ui, &look, &row) == Hit::Choose {
-                    choose = Some((None, videos));
+                if side_row(ui, &look, &row).0 == Hit::Choose {
+                    choose = Some(what);
                 }
-            }
-            ui.add_space(16.0);
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            write(
-                ui.painter(),
-                r.left_center() + vec2(10.0, 0.0),
-                Align2::LEFT_CENTER,
-                "Folders",
-                12.0,
-                MEDIUM,
-                look.faint,
-            );
-            let plus =
-                Rect::from_center_size(r.right_center() - vec2(17.0, 0.0), Vec2::splat(34.0));
-            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(plus));
-            if icon_button(&mut b, &look, icon::PLUS, "Add folder", false).clicked() {
-                self.pick_folder(ui.ctx(), false);
             }
             let mut fold = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    if part(ui, &look, "Albums", "New album") {
+                        self.ask = Some(Ask::Albums(Vec::new(), String::new()));
+                    }
+                    for (i, a) in self.library.albums.iter().enumerate() {
+                        let on = self.shown == Shown::Album(i);
+                        let name = display(&a.name);
+                        let row = RowOf {
+                            icon: icon::ALBUM,
+                            name: &name,
+                            count: a.photos.len(),
+                            depth: 0,
+                            on,
+                            kids: None,
+                            removable: true,
+                        };
+                        let (hit, resp) = side_row(ui, &look, &row);
+                        match hit {
+                            Hit::Choose => choose = Some(Shown::Album(i)),
+                            Hit::Remove => drop_album = Some(i),
+                            _ => {}
+                        }
+                        resp.context_menu(|ui| {
+                            if menu_entry(ui, &look, icon::RENAME, "Rename…", "") {
+                                self.ask = Some(Ask::RenameAlbum(i, a.name.clone()));
+                                ui.close();
+                            }
+                            if menu_entry(ui, &look, icon::TRASH, "Remove album", "") {
+                                drop_album = Some(i);
+                                ui.close();
+                            }
+                        });
+                    }
+                    if part(ui, &look, "Folders", "Add folder") {
+                        add_folder = true;
+                    }
                     // Large collections start folded below the first level.
                     let many = self.folders.len() > 24;
                     let mut hidden = usize::MAX;
@@ -153,7 +175,7 @@ impl App {
                         if kids && folded {
                             hidden = f.depth;
                         }
-                        let on = self.filter.as_deref() == Some(&f.path);
+                        let on = matches!(&self.shown, Shown::Folder(p) if *p == f.path);
                         let row = RowOf {
                             icon: if on { icon::FOLDER_OPEN } else { icon::FOLDER },
                             name: &f.name,
@@ -163,8 +185,8 @@ impl App {
                             kids: kids.then_some(!folded),
                             removable: f.root,
                         };
-                        match side_row(ui, &look, &row) {
-                            Hit::Choose => choose = Some((Some(f.path.clone()), false)),
+                        match side_row(ui, &look, &row).0 {
+                            Hit::Choose => choose = Some(Shown::Folder(f.path.clone())),
                             Hit::Fold => fold = Some((f.path.clone(), !folded)),
                             Hit::Remove => remove = Some(f.path.clone()),
                             Hit::None => {}
@@ -198,6 +220,18 @@ impl App {
                 let bar = Rect::from_min_size(track.min, vec2(w, 4.0));
                 p.rect_filled(bar, 2.0, look.accent);
             }
+            if let Some(m) = &self.making {
+                let x =
+                    Rect::from_center_size(r.right_top() + vec2(-18.0, 17.0), Vec2::splat(24.0));
+                let resp = ui
+                    .interact(x, ui.scope_id().with("stop"), Sense::click())
+                    .on_hover_text("Stop");
+                let c = if resp.hovered() { look.text } else { look.dim };
+                draw_icon(ui.painter(), x.center(), icon::CLOSE, 14.0, c);
+                if resp.clicked() {
+                    m.stop.store(true, Ordering::Relaxed);
+                }
+            }
         }
         let mut b = ui.new_child(
             egui::UiBuilder::new()
@@ -225,14 +259,14 @@ impl App {
             self.pick_folder(ui.ctx(), true);
         }
 
-        if let Some((filter, videos)) = choose {
-            self.filter = filter;
-            self.videos = videos;
-            self.selected = None;
-            self.drawer = false;
-            self.glide = None;
-            self.jump = Some(0.0);
-            self.rebuild();
+        if let Some(what) = choose {
+            self.show(what);
+        }
+        if let Some(i) = drop_album {
+            self.ask_remove_album(i);
+        }
+        if add_folder {
+            self.pick_folder(ui.ctx(), false);
         }
         if let Some(r) = remove {
             self.remove_folder(&r);
@@ -242,8 +276,8 @@ impl App {
     /// Only forgets the folder. The photos stay where they are.
     fn remove_folder(&mut self, r: &Path) {
         self.settings.folders.retain(|f| f != r);
-        if self.filter.as_ref().is_some_and(|f| f.starts_with(r)) {
-            self.filter = None;
+        if matches!(&self.shown, Shown::Folder(f) if f.starts_with(r)) {
+            self.shown = Shown::All;
         }
         let roots = self.settings.folders.clone();
         self.keep_place(|a| {
@@ -271,6 +305,10 @@ impl App {
                 ),
             });
         }
+        if let Some(m) = &self.making {
+            let t = m.part.load(Ordering::Relaxed) as f32 / 1000.0;
+            return Some(("Making the video".into(), Some(t)));
+        }
         if self.events.is_some() && self.first_scan {
             let n = thousands(self.photos.len());
             return Some((format!("Finding photos: {n}"), None));
@@ -287,6 +325,14 @@ impl App {
                 Some(1.0 - left as f32 / self.most_left as f32),
             ));
         }
+        if let Some(s) = &self.face_search {
+            let done = s.done.load(Ordering::Relaxed);
+            let left = s.all.saturating_sub(done);
+            return Some((
+                format!("Looking for people: {} left", thousands(left)),
+                Some(done as f32 / s.all.max(1) as f32),
+            ));
+        }
         match self.unreadable {
             0 => None,
             1 => Some(("1 file could not be opened".into(), None)),
@@ -295,7 +341,26 @@ impl App {
     }
 }
 
-fn side_row(ui: &mut Ui, look: &Look, row: &RowOf) -> Hit {
+/// Heading of a part of the list, with a plus behind it.
+fn part(ui: &mut Ui, look: &Look, name: &str, tip: &str) -> bool {
+    ui.add_space(12.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let at = r.left_center() + vec2(10.0, 0.0);
+    write(
+        ui.painter(),
+        at,
+        Align2::LEFT_CENTER,
+        name,
+        12.0,
+        MEDIUM,
+        look.faint,
+    );
+    let plus = Rect::from_center_size(r.right_center() - vec2(17.0, 0.0), Vec2::splat(34.0));
+    let mut b = ui.new_child(egui::UiBuilder::new().max_rect(plus));
+    icon_button(&mut b, look, icon::PLUS, tip, false).clicked()
+}
+
+fn side_row(ui: &mut Ui, look: &Look, row: &RowOf) -> (Hit, egui::Response) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, row.on, row.name));
     let h = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
@@ -347,7 +412,11 @@ fn side_row(ui: &mut Ui, look: &Look, row: &RowOf) -> Hit {
             p,
             pos2(r.right() - 11.0, y),
             Align2::RIGHT_CENTER,
-            &thousands(row.count),
+            &if row.count > 0 {
+                thousands(row.count)
+            } else {
+                String::new()
+            },
             12.0,
             REGULAR,
             look.faint.lerp_to_gamma(look.accent, on),
@@ -364,8 +433,10 @@ fn side_row(ui: &mut Ui, look: &Look, row: &RowOf) -> Hit {
         true if on_fold => Hit::Fold,
         true => Hit::Choose,
     };
-    if row.removable && on_end {
-        resp.on_hover_text("Remove from RustyPhotos. Files are kept.");
-    }
-    hit
+    let resp = if row.removable && on_end {
+        resp.on_hover_text("Remove from RustyPhotos. Files are kept.")
+    } else {
+        resp
+    };
+    (hit, resp)
 }

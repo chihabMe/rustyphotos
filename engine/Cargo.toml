@@ -1,0 +1,15 @@
+[package]
+name = "rustyphotos-engine"
+version = "0.3.0"
+edition = "2024"
+description = "Editing, enlarging, faces and places for RustyPhotos. Everything runs on this computer."
+license = "MIT"
+
+[dependencies]
+fast_image_resize = "6"
+rayon = "1"
+resvg = "0.51"
+
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

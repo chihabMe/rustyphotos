@@ -1,6 +1,10 @@
 //! The window: what it knows and what it does. How it looks is in the files next to it.
 
+mod actions;
+mod compare;
+mod editor;
 mod gallery;
+mod pages;
 mod sidebar;
 mod view;
 
@@ -16,31 +20,25 @@ use eframe::egui::{
     epaint::RectShape, pos2, vec2,
 };
 
+use rustyphotos::decode::{self, Pixels};
 use rustyphotos::import::{self, Report};
 use rustyphotos::layout::{self, GAP, HEADER, Layout};
-use rustyphotos::meta::{self, Details, Photo, SortBy};
+use rustyphotos::library::{Album, Library, Person};
+use rustyphotos::meta::{self, Details, MONTHS, Photo, SortBy};
 use rustyphotos::scan::{self, Event};
+use rustyphotos::search::Words;
 use rustyphotos::store::{Settings, Store, Theme};
 use rustyphotos::thumbs::{Done, Job, Thumbs};
+use rustyphotos::{moments, movie, people, places, saving, system};
 
 use crate::probe::Probe;
 use crate::theme::*;
-use crate::viewer::{self, HERO, HIDE_CONTROLS, Loader, Pose, Request, SLOW_STEP, STEP, Viewer};
+use crate::viewer::{
+    self, Bars, HERO, HIDE_CONTROLS, Loader, Pose, Request, SLOW_STEP, STEP, Viewer, draw_bars,
+    histogram,
+};
+use actions::{Ask, BIN, News, file_name, with_ctrl};
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 /// Thumbnails kept in graphics memory.
 const TEXTURE_BYTES: usize = 160 << 20;
 /// Height of a row of photos.
@@ -63,6 +61,69 @@ struct Import {
     result: Receiver<Result<Report, String>>,
 }
 
+/// What the large part of the window shows.
+#[derive(Clone, Debug, PartialEq)]
+enum Shown {
+    All,
+    Videos,
+    Favorites,
+    Folder(PathBuf),
+    /// Position in the list of albums.
+    Album(usize),
+    Moments,
+    People,
+    /// The photos of one moment or one person.
+    Set {
+        title: String,
+        text: String,
+        files: Arc<HashSet<PathBuf>>,
+        from: Box<Shown>,
+        person: Option<Arc<people::Group>>,
+    },
+}
+
+/// Leaves out some of the photos, wherever the user is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Only {
+    /// 1 for photos, 2 for videos.
+    kind: u8,
+    /// 1 for wide, 2 for tall, 3 for square.
+    shape: u8,
+    /// 1 for less than 2 megapixels, 2 for 2 to 8, 3 for more.
+    size: u8,
+    favorites: bool,
+}
+
+impl Only {
+    fn keeps(&self, p: &Photo) -> bool {
+        let r = p.w as f32 / p.h.max(1) as f32;
+        let mega = p.w as f32 * p.h as f32 / 1e6;
+        (match self.kind {
+            0 => true,
+            1 => !p.is_video(),
+            _ => p.is_video(),
+        }) && match self.shape {
+            0 => true,
+            1 => r > 1.05,
+            2 => r < 0.95,
+            _ => (0.95..=1.05).contains(&r),
+        } && match self.size {
+            0 => true,
+            1 => mega < 2.0,
+            2 => (2.0..=8.0).contains(&mega),
+            _ => mega > 8.0,
+        }
+    }
+}
+
+/// A video that is being made from photos.
+struct Making {
+    /// Set when the user does not want it any more.
+    stop: Arc<AtomicBool>,
+    /// From 0 to 1000.
+    part: Arc<AtomicUsize>,
+}
+
 struct Folder {
     path: PathBuf,
     name: String,
@@ -80,8 +141,46 @@ pub struct App {
     photos: Vec<Photo>,
     layout: Layout,
     folders: Vec<Folder>,
-    filter: Option<PathBuf>,
+    shown: Shown,
+    only: Only,
+    /// What is searched for, and whether the field for it is open.
+    query: String,
+    searching: bool,
+    /// Typing should go to the search field as soon as it is there.
+    focus_search: bool,
+    words: Option<Arc<Words>>,
+    words_busy: bool,
     stale: bool,
+    /// Arrange again as soon as no photo is open.
+    stale_after: bool,
+    library: Library,
+    /// Selected photos.
+    marked: HashSet<u128>,
+    /// Where a selection with Shift begins.
+    anchor: Option<usize>,
+
+    news: (std::sync::mpsc::Sender<News>, Receiver<News>),
+    ask: Option<Ask>,
+    asked_before: bool,
+    making: Option<Making>,
+
+    moments: Option<Vec<pages::Story>>,
+    moments_busy: bool,
+    faces: Option<Arc<people::Faces>>,
+    faces_busy: bool,
+    face_search: Option<people::Search>,
+    someone: Vec<pages::Someone>,
+    grouping: bool,
+    group_again: bool,
+    grouped_at: Instant,
+    page_offset: f32,
+    entered: Instant,
+
+    compare: Option<compare::Compare>,
+    editor: Option<Box<editor::Editor>>,
+    player: Option<view::Playing>,
+    moving: Option<view::Loop>,
+    reading: Option<view::Reading>,
 
     events: Option<Receiver<Event>>,
     stop: Arc<AtomicBool>,
@@ -107,9 +206,10 @@ pub struct App {
     last_g: Option<Instant>,
 
     viewer: Option<Viewer>,
+    /// True while an open photo is drawn, when `viewer` is on loan.
+    viewing: bool,
     loader: Loader,
     open_when_found: Option<PathBuf>,
-    delete: Option<PathBuf>,
     /// Answer of the folder window, and whether it is for importing.
     picked: Option<(Receiver<Option<PathBuf>>, bool)>,
     ask_import: Option<PathBuf>,
@@ -124,7 +224,6 @@ pub struct App {
     /// Size of the window, and the part of it that shows the gallery.
     window: Vec2,
     area: Rect,
-    videos: bool,
     video_count: usize,
     /// Folders the user opened or closed in the sidebar.
     folded: HashMap<PathBuf, bool>,
@@ -143,7 +242,7 @@ pub struct App {
     /// Bring this photo into view as soon as the page has its size.
     reveal: Option<usize>,
     leaving: Option<view::Leaving>,
-    details: Option<(u128, Receiver<Details>, Option<Details>)>,
+    details: Option<(u128, Receiver<view::Facts>, Option<view::Facts>)>,
 }
 
 impl App {
@@ -170,6 +269,7 @@ impl App {
             egui::TextureOptions::LINEAR,
         );
         let mut settings = store.settings();
+        let library = store.library();
         let mut open = None;
         let temporary = target.is_some();
         if let Some(t) = target {
@@ -195,8 +295,38 @@ impl App {
             temporary,
             layout: Layout::default(),
             folders: Vec::new(),
-            filter: None,
+            shown: Shown::All,
+            only: Only::default(),
+            query: String::new(),
+            searching: false,
+            focus_search: false,
+            words: None,
+            words_busy: false,
             stale: true,
+            stale_after: false,
+            library,
+            marked: HashSet::new(),
+            anchor: None,
+            news: channel(),
+            ask: None,
+            asked_before: false,
+            making: None,
+            moments: None,
+            moments_busy: false,
+            faces: None,
+            faces_busy: false,
+            face_search: None,
+            someone: Vec::new(),
+            grouping: false,
+            group_again: false,
+            grouped_at: Instant::now(),
+            page_offset: 0.0,
+            entered: Instant::now(),
+            compare: None,
+            editor: None,
+            player: None,
+            moving: None,
+            reading: None,
             events: None,
             stop: Arc::default(),
             pending: Vec::new(),
@@ -218,9 +348,9 @@ impl App {
             down: true,
             last_g: None,
             viewer: None,
+            viewing: false,
             loader: Loader::new(&cc.egui_ctx),
             open_when_found: open,
-            delete: None,
             picked: None,
             ask_import: None,
             import: None,
@@ -231,7 +361,6 @@ impl App {
             logo,
             window: Vec2::ZERO,
             area: Rect::ZERO,
-            videos: false,
             video_count: 0,
             folded: HashMap::new(),
             drawer: false,
@@ -296,7 +425,15 @@ impl App {
             self.unreadable = all.iter().filter(|p| !p.readable()).count();
             self.probe.scanned(now.len(), ms);
             now.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            self.keep_place(|app| app.photos = now);
+            if now != self.photos {
+                self.words = None;
+                self.moments = None;
+                self.keep_place(|app| app.photos = now);
+                if self.settings.people {
+                    self.look_for_people(ctx);
+                    self.group_people(ctx);
+                }
+            }
             self.thumbs.prepare(
                 self.layout
                     .order
@@ -315,6 +452,7 @@ impl App {
         {
             // First start: show photos as they are found.
             let new = std::mem::take(&mut self.pending);
+            self.words = None;
             self.keep_place(|app| app.photos.extend(new));
             self.last_merge = Instant::now();
         }
@@ -356,10 +494,28 @@ impl App {
         // Positions have changed, so nothing can return to its old place.
         self.leaving = None;
         let width = self.layout.width.max(200.0);
-        let filter = self.filter.clone();
-        let videos = self.videos;
-        let keep = |p: &Photo| {
-            (!videos || p.is_video()) && filter.as_ref().is_none_or(|f| p.path.starts_with(f))
+        let hits = match &self.words {
+            Some(w) if !self.query.trim().is_empty() => Some(w.find(&self.query)),
+            _ => None,
+        };
+        let love = &self.library.favorites;
+        let album = match self.shown {
+            Shown::Album(i) => self.library.albums.get(i),
+            _ => None,
+        };
+        let (shown, only) = (&self.shown, &self.only);
+        let any = *only != Only::default();
+        let keep = |i: usize, p: &Photo| {
+            (match shown {
+                Shown::All => true,
+                Shown::Videos => p.is_video(),
+                Shown::Favorites => love.contains(&p.path),
+                Shown::Folder(f) => p.path.starts_with(f),
+                Shown::Album(_) => album.is_some_and(|a| a.photos.contains(&p.path)),
+                Shown::Moments | Shown::People => false,
+                Shown::Set { files, .. } => files.contains(&p.path),
+            }) && (!any || only.keeps(p) && (!only.favorites || love.contains(&p.path)))
+                && hits.as_ref().is_none_or(|h| h.get(i) == Some(&true))
         };
         self.video_count = self.photos.iter().filter(|p| p.is_video()).count();
         let by = self.settings.sort;
@@ -400,6 +556,40 @@ impl App {
         {
             self.jump = Some(self.layout.rows[self.layout.row_of(t)].y);
         }
+    }
+
+    /// Opened photos are always shown on black.
+    fn dark(&self) -> bool {
+        self.viewer.is_some() || self.compare.is_some()
+    }
+
+    /// Collect what can be searched for, as soon as someone searches.
+    fn find_words(&mut self, ctx: &egui::Context) {
+        if self.words.is_some() || self.words_busy || !self.searching && self.query.is_empty() {
+            return;
+        }
+        self.words_busy = true;
+        let photos = self.photos.clone();
+        let people = self.names_by_photo();
+        let n = photos.len();
+        self.later(
+            ctx,
+            move || {
+                Words::new(&photos, |p| {
+                    people.get(&p.key()).cloned().unwrap_or_default()
+                })
+            },
+            move |app, _, w| {
+                app.words_busy = false;
+                // Photos that came in the meantime need another round.
+                if n == app.photos.len() {
+                    app.words = Some(Arc::new(w));
+                    if !app.query.is_empty() {
+                        app.keep_place(|_| {});
+                    }
+                }
+            },
+        );
     }
 
     fn change_settings(&mut self) {
@@ -648,86 +838,6 @@ impl App {
         }
     }
 
-    // ---- deleting -------------------------------------------------------
-
-    fn ask_delete(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.delete.clone() else {
-            return;
-        };
-        let bin = if cfg!(windows) {
-            "Recycle Bin"
-        } else {
-            "Trash"
-        };
-        let mut answer = None;
-        let look = if self.viewer.is_some() {
-            Look::DARK
-        } else {
-            self.look
-        };
-        let photo = self.photos.iter().find(|p| p.path == path);
-        let what = match photo {
-            Some(p) if p.is_video() => "video",
-            _ => "photo",
-        };
-        dialog(ctx, &look, "delete", icon::TRASH, look.danger, |ui| {
-            let title = format!("Move this {what} to the {bin}?");
-            paragraph(ui, &title, 18.0, BOLD, look.text);
-            ui.add_space(4.0);
-            let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
-            let g = line(
-                ui.painter(),
-                &name,
-                13.5,
-                REGULAR,
-                look.dim,
-                ui.available_width(),
-            );
-            ui.label(g);
-            answer = buttons(ui, &look, &format!("Move to {bin}"), Kind::Danger);
-        });
-        // Read after the frame that opened the question, so one key press cannot do both.
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            answer = Some(false);
-        } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            answer = Some(true);
-        }
-        match answer {
-            Some(true) => {
-                self.delete = None;
-                match trash::delete(&path) {
-                    Ok(()) => self.forget(&path),
-                    // Never falls back to deleting for good.
-                    Err(e) => self.say(format!("Could not move it to the {bin}: {e}")),
-                }
-            }
-            Some(false) => self.delete = None,
-            None => {}
-        }
-    }
-
-    /// Remove a deleted photo from the list and show the next one.
-    fn forget(&mut self, path: &Path) {
-        let selected = self.selected;
-        let viewer = self.viewer.take();
-        self.photos.retain(|p| p.path != path);
-        self.rebuild();
-        let n = self.layout.order.len();
-        self.selected = selected.filter(|_| n > 0).map(|p| p.min(n - 1));
-        if let Some(mut v) = viewer
-            && n > 0
-        {
-            v.show(v.pos.min(n - 1));
-            v.before = None;
-            self.viewer = Some(v);
-        }
-        self.say(if cfg!(windows) {
-            "Moved to the Recycle Bin"
-        } else {
-            "Moved to the Trash"
-        });
-    }
-
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some((s, t)) = &self.toast else { return };
         let t = t.elapsed().as_secs_f32();
@@ -741,7 +851,13 @@ impl App {
             shadow: Color32::from_black_alpha(90),
             ..Look::DARK
         };
-        let bottom = if self.viewer.is_some() { 96.0 } else { 26.0 };
+        let bottom = if self.player.is_some() || self.reading.is_some() {
+            156.0
+        } else if self.viewer.is_some() || !self.marked.is_empty() {
+            96.0
+        } else {
+            26.0
+        };
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Foreground)
             .anchor(
@@ -784,11 +900,7 @@ impl App {
         let time = if self.frame < 20 { 0.0 } else { 0.3 };
         let t = ctx.animate_bool_with_time(egui::Id::unique("theme"), light, time);
         let look = Look::mix(t);
-        let shown = if self.viewer.is_some() {
-            Look::DARK
-        } else {
-            look
-        };
+        let shown = if self.dark() { Look::DARK } else { look };
         if self.styled != Some(shown) {
             shown.apply(ctx);
             self.styled = Some(shown);
@@ -831,6 +943,12 @@ impl Drop for App {
             self.save_settings();
         }
         self.stop.store(true, Ordering::Relaxed);
+        // Faces that were found already need not be looked for again.
+        if let (Some(s), Some(f)) = (self.face_search.take(), &mut self.faces) {
+            let f = Arc::make_mut(f);
+            s.receive(f);
+            let _ = people::save(&self.store.faces(), f);
+        }
         // Wait for the photo being copied, so that no half file stays behind.
         if let Some(i) = self.import.take() {
             i.stop.store(true, Ordering::Relaxed);
@@ -845,7 +963,8 @@ impl eframe::App for App {
             let v = self.viewer.as_ref();
             format!(
                 "photos={} offset={:.0} selected={:?} open={:?} zoom={:.2} pan={:.0},{:.0} \
-                 turns={} slideshow={} asking={} filter={:?} size={:.0}",
+                 turns={} slideshow={} asking={} size={:.0} marked={} query={:?} shown={} \
+                 favorites={} video={:.1} editor={}",
                 self.layout.order.len(),
                 self.offset,
                 self.selected,
@@ -855,9 +974,17 @@ impl eframe::App for App {
                 v.map_or(0.0, |v| v.pan.y),
                 v.map_or(0, |v| v.turns()),
                 v.is_some_and(|v| v.slideshow.is_some()),
-                self.delete.is_some() || self.ask_import.is_some(),
-                self.filter.as_ref().and_then(|f| f.file_name()),
+                self.ask.is_some() || self.ask_import.is_some(),
                 self.settings.row_height,
+                self.marked.len(),
+                self.query,
+                match &self.shown {
+                    Shown::Set { title, .. } => format!("Set({title})"),
+                    s => format!("{s:?}"),
+                },
+                self.library.favorites.len(),
+                self.player.as_ref().map_or(-1.0, |p| p.player.position()),
+                self.editor.as_ref().map_or("no".into(), |e| e.describe()),
             )
         };
         self.probe.script(ctx, input, state);
@@ -874,13 +1001,17 @@ impl eframe::App for App {
         self.receive_folder();
         self.receive_import(&ctx);
         self.receive_thumbs(&ctx);
+        self.receive_news(&ctx);
+        self.people_work(&ctx);
+        self.find_words(&ctx);
 
-        let asking = self.delete.is_some() || self.ask_import.is_some();
+        let asking = self.ask.is_some() || self.ask_import.is_some();
+        let typing = ctx.egui_wants_keyboard_input();
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.rescan();
         }
         if ctx.input(|i| i.key_pressed(Key::F11))
-            || (self.viewer.is_some() && !asking && ctx.input(|i| i.key_pressed(Key::F)))
+            || (self.viewer.is_some() && !asking && !typing && pressed(&ctx, &[Key::F]).is_some())
         {
             let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
@@ -898,7 +1029,17 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(650));
         }
 
-        let live = self.viewer.is_none();
+        if self.stale_after && self.viewer.is_none() {
+            self.stale_after = false;
+            self.keep_place(|_| {});
+        }
+        if self.viewer.is_none() {
+            // Nothing goes on playing where nobody sees it.
+            self.player = None;
+            self.moving = None;
+            self.reading = None;
+        }
+        let live = self.viewer.is_none() && self.compare.is_none();
         if live || self.opening() {
             let side = ctx.animate_bool_with_time_and_easing(
                 egui::Id::unique("sidebar"),
@@ -931,20 +1072,27 @@ impl eframe::App for App {
                 );
                 self.sidebar(&mut part(at, "side"));
             }
-            if !asking && live && self.viewer.is_none() {
+            if !asking && !typing && live && self.viewer.is_none() && self.compare.is_none() {
                 self.gallery_keys(&ctx);
             }
         }
-        if !live {
+        if self.compare.is_some() {
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("compare"));
+            self.compare_view(&mut c);
+        } else if self.editor.is_some() {
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("edit"));
+            self.editor_view(&mut c);
+        } else if !live {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("view"));
             self.view(&mut c);
         } else {
             self.leave(ui, full);
         }
         if asking {
-            self.ask_delete(&ctx);
+            self.answer(&ctx);
             self.confirm_import(&ctx);
-        } else if self.delete.is_some() {
+        }
+        if self.ask.is_some() && !self.asked_before {
             ctx.request_repaint();
         }
         if self.jump.is_some() {
@@ -1186,6 +1334,7 @@ mod tests {
             w: 200,
             h: 100,
             orientation: 1,
+            ..Default::default()
         };
         let photos = [p("/a/x.jpg"), p("/a/b/y.jpg"), p("/a/b/c/z.jpg")];
         let l = folder_list(&["/a".into()], &photos);

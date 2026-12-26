@@ -139,6 +139,7 @@ pub fn read_safely(path: &Path, size: u64, mtime: i64) -> Photo {
         w: 0,
         h: 0,
         orientation: 1,
+        ..Default::default()
     })
 }
 

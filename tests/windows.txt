@@ -11,6 +11,19 @@ wait 900
 shot shots/7-details.png
 key I
 wait 500
+key E
+wait 3000
+state editing
+shot shots/8-editor.png
+key 5
+wait 700
+click 90 9.5
+wait 6000
+shot shots/9-background.png
+key Escape
+wait 700
+key Enter
+wait 700
 wheel 3
 wait 500
 state zoomed
@@ -26,6 +39,28 @@ shot shots/3-year-bar.png
 key Home
 wait 1200
 shot shots/5-video.png
+key F ctrl
+wait 500
+type mp4
+wait 900
+state found
+double 28 27
+wait 1500
+state video
+key Space
+wait 1500
+state played
+shot shots/10-video.png
+key Escape
+wait 700
+key Escape
+key Escape
+wait 300
+click 9 23.5
+wait 1500
+shot shots/12-moments.png
+click 7 9.7
+wait 700
 key L
 key Delete
 wait 300

@@ -3,10 +3,21 @@
 use super::*;
 
 /// Room for the title bar. Photos scroll underneath it.
-const TOP: f32 = 76.0;
+pub(super) const TOP: f32 = 76.0;
 const SIDE: f32 = 20.0;
 const RADIUS: f32 = 7.0;
 const FADE_IN: f32 = 0.22;
+
+/// What a click in the gallery is for.
+#[derive(Clone, Copy)]
+enum Hit {
+    Open(usize),
+    /// Select it, or not any more.
+    Mark(usize),
+    /// Select everything up to here.
+    Until(usize),
+    Menu(usize),
+}
 
 impl App {
     /// `live` is false while an opened photo covers the gallery.
@@ -14,7 +25,7 @@ impl App {
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0.0, self.look.bg);
         let width = (area.width() - SIDE * 2.0).max(200.0);
-        if self.stale || self.layout.order.is_empty() {
+        if self.stale {
             self.layout.width = width;
             self.rebuild();
         } else if (width - self.layout.width).abs() > 0.5 {
@@ -22,6 +33,15 @@ impl App {
         }
         self.area = area;
         self.page = area.height() - TOP;
+        if self.is_page() && !self.photos.is_empty() {
+            if self.shown == Shown::Moments {
+                self.moments_page(ui, live);
+            } else {
+                self.people_page(ui, live);
+            }
+            self.top_bar(ui);
+            return;
+        }
         if self.photos.is_empty() || self.layout.order.is_empty() {
             self.welcome(ui);
             self.top_bar(ui);
@@ -73,7 +93,16 @@ impl App {
             let resp = ui.interact(zone, ui.scope_id().with("photos"), Sense::click());
             let view = view.translate(vec2(0.0, -TOP));
             let mouse = resp.hover_pos().filter(|_| live);
-            clicked = self.draw(ui, origin, view, mouse, resp.clicked());
+            let click = resp.clicked() || resp.secondary_clicked();
+            clicked = self.draw(ui, origin, view, mouse, click, resp.secondary_clicked());
+            if let Some(Hit::Menu(p)) = clicked {
+                self.press(p);
+            }
+            let look = self.look;
+            resp.context_menu(|ui| {
+                let files = self.chosen();
+                self.photo_menu(ui, &look, &files);
+            });
         });
         let offset = out.state.clamped_offset().y;
         if (offset - self.offset).abs() > 0.5 {
@@ -89,8 +118,14 @@ impl App {
         }
         self.year_bar(ui, area);
         self.top_bar(ui);
-        if let Some(p) = clicked {
-            self.open(p);
+        if live {
+            self.selection_bar(ui);
+        }
+        match clicked {
+            Some(Hit::Open(p)) => self.open(p),
+            Some(Hit::Mark(p)) => self.mark(p),
+            Some(Hit::Until(p)) => self.mark_until(p),
+            _ => {}
         }
     }
 
@@ -119,7 +154,8 @@ impl App {
         view: Rect,
         mouse: Option<egui::Pos2>,
         click: bool,
-    ) -> Option<usize> {
+        menu: bool,
+    ) -> Option<Hit> {
         let paint = ui.painter();
         let look = self.look;
         for s in &self.layout.sections {
@@ -145,6 +181,8 @@ impl App {
             );
         }
 
+        let keys = ui.input(|i| i.modifiers);
+        let many = !self.marked.is_empty();
         let mut hit = None;
         let mut missing = Vec::new();
         let (mut waiting, mut blank) = (0, 0_usize);
@@ -202,7 +240,8 @@ impl App {
                 let id = egui::Id::unique(("cell", key));
                 let over = mouse.is_some_and(|m| cell.contains(m));
                 let hover = ui.ctx().animate_bool_with_time(id, over, 0.18);
-                let on = self.selected == Some(pos);
+                let marked = many && self.marked.contains(&key);
+                let on = marked || self.selected == Some(pos);
                 let chosen = ui.ctx().animate_bool_with_time(id.with("on"), on, 0.14);
                 // The chosen photo steps back a little and gets a ring around it.
                 let r = cell.shrink(5.0 * chosen);
@@ -257,6 +296,36 @@ impl App {
                         paint.galley(at, g, white);
                     }
                 }
+                if self.library.favorites.contains(&photo.path) && r.width() > 50.0 {
+                    let at = r.right_top() + vec2(-17.0, 17.0);
+                    heart(
+                        paint,
+                        at + vec2(0.0, 1.0),
+                        17.0,
+                        Color32::from_black_alpha(90),
+                    );
+                    heart(paint, at, 15.0, Color32::WHITE);
+                }
+                // A place to select it, on every photo as soon as one is selected.
+                let tick = r.left_top() + vec2(19.0, 19.0);
+                let show = if many { 1.0 } else { hover };
+                let on_tick = over && mouse.is_some_and(|m| (m - tick).length() < 17.0);
+                if show > 0.0 && r.width() > 50.0 {
+                    let t = ui
+                        .ctx()
+                        .animate_bool_with_time(id.with("tick"), marked, 0.12);
+                    let white = Color32::WHITE.gamma_multiply(show);
+                    let back = Color32::from_black_alpha(
+                        (if on_tick { 130.0 } else { 80.0 } * show) as u8,
+                    );
+                    paint.circle(tick, 10.0, back, Stroke::new(1.5, white));
+                    if t > 0.0 {
+                        paint.circle_filled(tick, 11.0 * t, look.accent);
+                    }
+                    if t > 0.0 || on_tick {
+                        draw_icon(paint, tick, icon::CHECK, 14.0, white);
+                    }
+                }
                 if photo.is_video() && !self.failed.contains(&key) {
                     play_badge(paint, r.left_bottom() + vec2(20.0, -18.0), 11.0);
                 }
@@ -267,7 +336,12 @@ impl App {
                 if over {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     if click {
-                        hit = Some(pos);
+                        hit = Some(match () {
+                            _ if menu => Hit::Menu(pos),
+                            _ if keys.shift => Hit::Until(pos),
+                            _ if many || keys.command || on_tick => Hit::Mark(pos),
+                            _ => Hit::Open(pos),
+                        });
                     }
                 }
             }
@@ -288,19 +362,39 @@ impl App {
 
     /// Name of what is shown, and below it how much there is.
     fn heading(&self) -> (String, String) {
-        let name = match &self.filter {
-            Some(f) => display(&f.file_name().unwrap_or(f.as_os_str()).to_string_lossy()),
-            None if self.videos => "Videos".to_owned(),
-            None => "All photos".to_owned(),
+        let name = match &self.shown {
+            Shown::Folder(f) => display(&f.file_name().unwrap_or(f.as_os_str()).to_string_lossy()),
+            Shown::Videos => "Videos".to_owned(),
+            Shown::Favorites => "Favorites".to_owned(),
+            Shown::Album(i) => {
+                let a = self.library.albums.get(*i);
+                a.map_or(String::new(), |a| display(&a.name))
+            }
+            Shown::Moments => return ("Moments".into(), "Small stories from your photos".into()),
+            Shown::People => {
+                let s = match self.someone.len() {
+                    0 => String::new(),
+                    1 => "1 person".into(),
+                    n => format!("{} people", thousands(n)),
+                };
+                return ("People".into(), s);
+            }
+            Shown::Set { title, .. } => display(title),
+            Shown::All => "All photos".to_owned(),
         };
         let n = self.layout.order.len();
-        let what = match (self.videos, n) {
+        let what = match (self.shown == Shown::Videos, n) {
             (true, 1) => "video",
             (true, _) => "videos",
             (false, 1) => "photo",
             (false, _) => "photos",
         };
-        let count = format!("{} {what}", thousands(n));
+        let count = match &self.shown {
+            Shown::Set { text, .. } if !text.is_empty() => {
+                format!("{text}, {} {what}", thousands(n))
+            }
+            _ => format!("{} {what}", thousands(n)),
+        };
         // Once a month heading has scrolled away, the bar takes over its job.
         let i = self
             .layout
@@ -309,7 +403,7 @@ impl App {
         match i.checked_sub(1).and_then(|i| self.layout.sections.get(i)) {
             Some(s) => (
                 format!("{} {}", MONTHS[s.month as usize - 1], s.year),
-                if self.filter.is_some() {
+                if self.shown != Shown::All {
                     format!("{name}, {count}")
                 } else {
                     count
@@ -342,11 +436,20 @@ impl App {
             }
             left += 34.0;
         }
+        if let Shown::Set { from, .. } = &self.shown {
+            let r = Rect::from_min_size(pos2(left - 8.0, bar.top() + 16.0), Vec2::splat(34.0));
+            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            let to = (**from).clone();
+            if icon_button(&mut b, &look, icon::BACK, "Back (Esc)", false).clicked() {
+                self.show(to);
+            }
+            left += 34.0;
+        }
 
         let mut right = bar.right() - SIDE + 8.0;
-        if !self.photos.is_empty() {
+        if !self.photos.is_empty() && !self.is_page() {
             let r = Rect::from_min_max(
-                pos2(right - 250.0, bar.top() + 16.0),
+                pos2((right - 620.0).max(left), bar.top() + 16.0),
                 pos2(right, bar.top() + 50.0),
             );
             let mut b = ui.new_child(
@@ -373,19 +476,43 @@ impl App {
                         }
                     }
                 });
-            b.add_space(6.0);
-            let large = icon_button(&mut b, &look, icon::LARGE, "Larger (+)", false);
-            let mut size = self.settings.row_height;
-            if slider(&mut b, &look, &mut size, SIZES, 96.0, "Photo size") {
-                self.set_size(size);
+            self.filter_button(&mut b);
+            right = self.search_field(&mut b, bar.width());
+            if let Shown::Set { person, title, .. } = &self.shown {
+                let ask = person
+                    .as_ref()
+                    .map(|p| Ask::Person((**p).clone(), title.clone()))
+                    .filter(|_| {
+                        icon_button(&mut b, &look, icon::RENAME, "Change the name", false).clicked()
+                    });
+                let video = icon_button(&mut b, &look, icon::VIDEOS, "Save as video", false);
+                let play = icon_button(&mut b, &look, icon::PLAY, "Slideshow (S)", false);
+                right = play.rect.left() - 12.0;
+                if ask.is_some() {
+                    self.ask = ask;
+                }
+                if video.clicked() {
+                    self.save_movie(ui.ctx());
+                } else if play.clicked() {
+                    self.play_all(ui.ctx());
+                }
             }
-            let small = icon_button(&mut b, &look, icon::SMALL, "Smaller (−)", false);
-            if large.clicked() {
-                self.set_size(self.settings.row_height * 1.2);
-            } else if small.clicked() {
-                self.set_size(self.settings.row_height / 1.2);
+            // The size can also be changed with the keys, so it goes first when room is short.
+            if right - left > 460.0 {
+                b.add_space(6.0);
+                let large = icon_button(&mut b, &look, icon::LARGE, "Larger (+)", false);
+                let mut size = self.settings.row_height;
+                if slider(&mut b, &look, &mut size, SIZES, 96.0, "Photo size") {
+                    self.set_size(size);
+                }
+                let small = icon_button(&mut b, &look, icon::SMALL, "Smaller (−)", false);
+                if large.clicked() {
+                    self.set_size(self.settings.row_height * 1.2);
+                } else if small.clicked() {
+                    self.set_size(self.settings.row_height / 1.2);
+                }
+                right = small.rect.left() - 12.0;
             }
-            right = small.rect.left() - 12.0;
         }
 
         // The title slides when it changes, up or down with the photos.
@@ -522,10 +649,30 @@ impl App {
                 "Add your first folder",
                 "Photos stay where they are, on this computer.",
             )
-        } else if self.videos {
-            ("No videos", "Videos in your folders appear here.")
+        } else if !self.query.trim().is_empty() {
+            if self.words.is_none() {
+                ("Searching", "One moment.")
+            } else {
+                (
+                    "Nothing found",
+                    "Try a month, a year, a city, a camera or a folder.",
+                )
+            }
+        } else if self.only != Only::default() {
+            ("Nothing here", "No photo fits the filter.")
         } else {
-            ("Nothing here", "This folder has no photos.")
+            match &self.shown {
+                Shown::Videos => ("No videos", "Videos in your folders appear here."),
+                Shown::Favorites => (
+                    "No favorites yet",
+                    "Press D on a photo you love, or use the heart.",
+                ),
+                Shown::Album(_) => (
+                    "This album is empty",
+                    "Select photos and choose “Add to album”.",
+                ),
+                _ => ("Nothing here", "There are no photos in here."),
+            }
         };
         let c = area.center() - vec2(0.0, 50.0);
         let p = ui.painter();
@@ -579,8 +726,31 @@ impl App {
         if hit(&[Key::B]) {
             self.toggle_sidebar();
         }
+        if with_ctrl(ctx, Key::F) || hit(&[Key::Slash]) {
+            if self.is_page() {
+                self.show(Shown::All);
+            }
+            self.start_search(ctx);
+            return;
+        }
+        if hit(&[Key::Escape]) {
+            if !self.marked.is_empty() {
+                self.marked.clear();
+            } else if self.selected.is_some() {
+                self.selected = None;
+            } else if !self.query.is_empty() {
+                self.stop_search();
+            } else if let Shown::Set { from, .. } = &self.shown {
+                let to = (**from).clone();
+                self.show(to);
+            }
+            return;
+        }
         let n = self.layout.order.len();
         if n == 0 {
+            if hit(&[Key::F1, Key::Questionmark]) {
+                self.ask = Some(Ask::Keys);
+            }
             return;
         }
         let shift = |key: Key| pressed(ctx, &[key]).is_some_and(|m| m.shift);
@@ -640,10 +810,271 @@ impl App {
         } else if hit(&[Key::S]) {
             self.open(from);
             self.toggle_slideshow(ctx);
-        } else if hit(&[Key::Delete]) {
-            self.delete = cur.and_then(|p| self.photo_at(p)).map(|p| p.path.clone());
-        } else if hit(&[Key::Escape]) {
-            self.selected = None;
+        } else if hit(&[Key::X]) {
+            self.mark(from);
+            self.selected = Some(from);
+        } else if hit(&[Key::C]) && self.marked.len() > 1 {
+            let f = self.chosen();
+            self.compare(&f);
+        } else if with_ctrl(ctx, Key::A) {
+            let all = self.layout.order.iter();
+            self.marked = all.map(|i| self.photos[*i as usize].key()).collect();
+        }
+        self.action_keys(ctx);
+    }
+
+    // ---- selecting ------------------------------------------------------
+
+    /// The right mouse button takes the selection it is on, or else this photo alone.
+    fn press(&mut self, pos: usize) {
+        let marked = self
+            .photo_at(pos)
+            .is_some_and(|p| self.marked.contains(&p.key()));
+        if !marked {
+            self.marked.clear();
+        }
+        self.selected = Some(pos);
+    }
+
+    fn mark(&mut self, pos: usize) {
+        if let Some(k) = self.photo_at(pos).map(Photo::key)
+            && !self.marked.remove(&k)
+        {
+            self.marked.insert(k);
+        }
+        self.anchor = Some(pos);
+        self.selected = None;
+    }
+
+    fn mark_until(&mut self, pos: usize) {
+        let from = self.anchor.or(self.selected).unwrap_or(pos);
+        for p in from.min(pos)..=from.max(pos) {
+            if let Some(k) = self.photo_at(p).map(Photo::key) {
+                self.marked.insert(k);
+            }
+        }
+        self.anchor = Some(pos);
+        self.selected = None;
+    }
+
+    /// Floats at the bottom while photos are selected.
+    fn selection_bar(&mut self, ui: &mut Ui) {
+        let look = self.look;
+        let ctx = ui.ctx().clone();
+        let n = self.marked.len();
+        let id = egui::Id::unique("selection");
+        let t = ctx.animate_bool_with_time_and_easing(id, n > 0, 0.2, ease);
+        if t <= 0.0 {
+            return;
+        }
+        let compare = (2..=4).contains(&n);
+        let count = match n {
+            0 => String::new(),
+            n => format!("{} selected", thousands(n)),
+        };
+        let g = line(ui.painter(), &count, 13.5, MEDIUM, look.text, 200.0);
+        let tools = 6 + usize::from(compare);
+        let w = g.size().x + 40.0 + tools as f32 * 38.0;
+        let size = vec2(w, 50.0);
+        let at = pos2(
+            self.area.center().x - w / 2.0,
+            self.area.bottom() - 72.0 + 40.0 * (1.0 - t),
+        );
+        let r = Rect::from_min_size(at, size);
+        // Swallow clicks, so they never reach photos below.
+        ui.interact(r, id, Sense::click());
+        let mut b = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(r.shrink2(vec2(10.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        b.multiply_opacity(t);
+        float(b.painter(), &look, r, 16);
+        b.spacing_mut().item_spacing.x = 4.0;
+        let (q, _) = b.allocate_exact_size(vec2(g.size().x + 18.0, 34.0), Sense::hover());
+        let at = pos2(q.left() + 8.0, q.center().y - g.size().y / 2.0);
+        b.painter().galley(at, g, look.text);
+        if n == 0 {
+            return;
+        }
+        let mut tool = |c, tip| icon_button(&mut b, &look, c, tip, false);
+        let love = tool(icon::HEART, "Favorite (D)").clicked();
+        let album = tool(icon::ALBUM, "Add to album").clicked();
+        let copy = tool(icon::COPY, "Copy (Ctrl C)").clicked();
+        let compare = compare && tool(icon::COMPARE, "Compare (C)").clicked();
+        let bin = tool(icon::TRASH, "Delete (Del)").clicked();
+        let more = tool(icon::MORE, "More");
+        let clear = tool(icon::CLOSE, "Select nothing (Esc)").clicked();
+        egui::Popup::menu(&more)
+            .align(egui::RectAlign::TOP_END)
+            .gap(10.0)
+            .show(|ui| {
+                let files = self.chosen();
+                self.photo_menu(ui, &look, &files);
+            });
+        if love {
+            let f = self.chosen();
+            self.favorite(&f);
+        } else if album {
+            self.ask = Some(Ask::Albums(self.chosen(), String::new()));
+        } else if copy {
+            let f = self.chosen();
+            self.copy(&ctx, f);
+        } else if compare {
+            let f = self.chosen();
+            self.compare(&f);
+        } else if bin {
+            let f = self.chosen();
+            self.ask_delete(f);
+        } else if clear {
+            self.marked.clear();
+        }
+    }
+
+    // ---- searching ------------------------------------------------------
+
+    pub(super) fn start_search(&mut self, ctx: &egui::Context) {
+        self.searching = true;
+        self.focus_search = true;
+        ctx.request_repaint();
+    }
+
+    fn stop_search(&mut self) {
+        self.searching = false;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.keep_place(|_| {});
+        }
+    }
+
+    /// Opens to the left when it is needed. Returns where it begins.
+    fn search_field(&mut self, b: &mut Ui, room: f32) -> f32 {
+        let look = self.look;
+        let ctx = b.ctx().clone();
+        let id = egui::Id::unique("search");
+        let open = self.searching || !self.query.is_empty();
+        let t = ctx.animate_bool_with_time_and_easing(id.with("open"), open, 0.2, ease);
+        let icon_only = 34.0;
+        let w = icon_only + (270f32.min(room * 0.4) - icon_only) * t;
+        if t <= 0.0 {
+            let r = icon_button(b, &look, icon::SEARCH, "Search (Ctrl F)", false);
+            if r.clicked() {
+                self.start_search(&ctx);
+            }
+            return r.rect.left() - 12.0;
+        }
+        let (r, _) = b.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+        let p = b.painter();
+        let focus = ctx.memory(|m| m.has_focus(id));
+        let color = if focus { look.accent } else { look.line };
+        p.rect(
+            r,
+            10.0,
+            look.text.gamma_multiply(0.05),
+            Stroke::new(1.0, color.gamma_multiply(t)),
+            StrokeKind::Inside,
+        );
+        draw_icon(
+            p,
+            r.left_center() + vec2(17.0, 0.0),
+            icon::SEARCH,
+            16.0,
+            look.dim,
+        );
+        let inner = Rect::from_min_max(r.min + vec2(34.0, 0.0), pos2(r.right() - 30.0, r.bottom()));
+        if inner.width() > 40.0 {
+            let mut c = b.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            c.set_clip_rect(inner);
+            let hint = "Place, date, person, name";
+            let edit = egui::TextEdit::singleline(&mut self.query)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .font(egui::FontId::proportional(13.5))
+                .text_color(look.text)
+                .hint_text(egui::RichText::new(hint).color(look.faint))
+                .desired_width(f32::INFINITY);
+            let resp = c.add(edit);
+            if std::mem::take(&mut self.focus_search) {
+                resp.request_focus();
+            }
+            if resp.changed() {
+                self.glide = None;
+                self.jump = Some(0.0);
+                self.selected = None;
+                self.marked.clear();
+                self.rebuild();
+            }
+            if resp.lost_focus() {
+                if ctx.input(|i| i.key_pressed(Key::Escape)) || self.query.is_empty() {
+                    self.stop_search();
+                } else if ctx.input(|i| i.key_pressed(Key::Enter)) && !self.layout.order.is_empty()
+                {
+                    self.selected = Some(0);
+                }
+            }
+        }
+        let x = Rect::from_center_size(r.right_center() - vec2(16.0, 0.0), Vec2::splat(26.0));
+        let resp = b.interact(x, id.with("clear"), Sense::click());
+        let color = if resp.hovered() {
+            look.text
+        } else {
+            look.faint
+        };
+        draw_icon(b.painter(), x.center(), icon::CLOSE, 15.0, color);
+        if resp.clicked() {
+            self.stop_search();
+        }
+        r.left() - 12.0
+    }
+
+    fn filter_button(&mut self, b: &mut Ui) {
+        let look = self.look;
+        let on = self.only != Only::default();
+        let r = icon_button(b, &look, icon::FILTER, "Filter", on);
+        let mut only = self.only;
+        egui::Popup::menu(&r)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let group = |ui: &mut Ui, name: &str, v: &mut u8, items: &[&str]| {
+                    caption(ui, &look, name);
+                    for (i, s) in items.iter().enumerate() {
+                        let i = i as u8 + 1;
+                        if menu_item(ui, &look, s, *v == i) {
+                            *v = if *v == i { 0 } else { i };
+                        }
+                    }
+                };
+                if menu_item(ui, &look, "Only favorites", only.favorites) {
+                    only.favorites = !only.favorites;
+                }
+                group(ui, "Kind", &mut only.kind, &["Photos", "Videos"]);
+                group(ui, "Shape", &mut only.shape, &["Wide", "Tall", "Square"]);
+                let sizes = [
+                    "Small, below 2 MP",
+                    "Medium, 2 to 8 MP",
+                    "Large, above 8 MP",
+                ];
+                group(ui, "Size", &mut only.size, &sizes);
+                if only != Only::default() {
+                    ui.add_space(6.0);
+                    if sized_button(ui, &look, None, "Show everything", Kind::Plain, 190.0)
+                        .clicked()
+                    {
+                        only = Only::default();
+                        ui.close();
+                    }
+                }
+            });
+        if only != self.only {
+            self.marked.clear();
+            self.keep_place(|a| a.only = only);
         }
     }
 }

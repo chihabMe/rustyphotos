@@ -7,12 +7,28 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-/// File types shown in the gallery.
-pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "heic", "heif",
+pub const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// File types shown in the gallery.
+pub const EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "heic",
+    "heif", "svg", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Photo {
     pub path: PathBuf,
     pub size: u64,
@@ -27,6 +43,11 @@ pub struct Photo {
     pub h: u32,
     /// EXIF orientation, 1 to 8.
     pub orientation: u8,
+    /// Latitude and longitude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
 }
 
 impl Photo {
@@ -103,6 +124,7 @@ pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
         w: 0,
         h: 0,
         orientation: 1,
+        ..Default::default()
     };
     if crate::video::is_video(path) {
         let i = crate::video::info(path);
@@ -115,15 +137,16 @@ pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
         h,
         tags,
         upright,
-    }) = jpeg_header(path)
-        .or_else(|| heic_header(path))
-        .or_else(|| other_header(path))
+    }) = header(path)
     else {
         return p;
     };
     (p.w, p.h) = (w, h);
 
     if let Some(x) = tags {
+        let d = describe(&x);
+        p.camera = d.camera;
+        p.place = d.place.map(|(a, b)| (a as f32, b as f32));
         p.taken = [
             exif::Tag::DateTimeOriginal,
             exif::Tag::DateTimeDigitized,
@@ -164,9 +187,7 @@ pub fn details(path: &Path) -> Details {
     if crate::video::is_video(path) {
         return Details::default();
     }
-    jpeg_header(path)
-        .or_else(|| heic_header(path))
-        .or_else(|| other_header(path))
+    header(path)
         .and_then(|h| h.tags)
         .map(|x| describe(&x))
         .unwrap_or_default()
@@ -255,6 +276,35 @@ struct Header {
     upright: bool,
 }
 
+fn header(path: &Path) -> Option<Header> {
+    let plain = |(w, h), tags| Header {
+        w,
+        h,
+        tags,
+        upright: false,
+    };
+    if crate::raw::is_raw(path) {
+        let file = std::fs::read(path).ok()?;
+        return Some(plain(crate::raw::size(&file)?, tags(path)));
+    }
+    if crate::raw::is_svg(path) {
+        let file = std::fs::read(path).ok()?;
+        return Some(plain(rustyphotos_engine::svg::size(&file)?, None));
+    }
+    jpeg_header(path)
+        .or_else(|| heic_header(path))
+        .or_else(|| other_header(path))
+}
+
+/// The camera's notes in any file that can hold them.
+pub fn tags(path: &Path) -> Option<exif::Exif> {
+    if let Some(h) = heic_header(path) {
+        return h.tags;
+    }
+    let f = File::open(path).ok()?;
+    forgiving(reader().read_from_container(&mut BufReader::new(f)))
+}
+
 /// Reads only the first few kilobytes, which is what makes the first scan fast.
 fn jpeg_header(path: &Path) -> Option<Header> {
     let mut d = jpeg_decoder::Decoder::new(BufReader::new(File::open(path).ok()?));
@@ -301,9 +351,8 @@ fn other_header(path: &Path) -> Option<Header> {
         .ok()?
         .into_dimensions()
         .ok()?;
-    let tags = File::open(path)
-        .ok()
-        .and_then(|f| forgiving(reader().read_from_container(&mut BufReader::new(f))));
+    let f = File::open(path).ok()?;
+    let tags = forgiving(reader().read_from_container(&mut BufReader::new(f)));
     Some(Header {
         w,
         h,
@@ -369,6 +418,7 @@ mod tests {
             w: 1,
             h: 1,
             orientation: 1,
+            ..Photo::default()
         };
         let mut b = a.clone();
         assert_eq!(a.key(), b.key());

@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --features probe
+      - run: cargo test --locked --workspace --features probe
       - name: Use the program
         shell: bash
         timeout-minutes: 5
@@ -29,6 +29,9 @@ jobs:
           grep -q 'photos=302 ' shots/log.txt
           grep -q 'opened: .* open=Some' shots/log.txt
           grep -q 'deleted: photos=301 ' shots/log.txt
+          grep -q 'editing: .* editor=Adjust' shots/log.txt
+          grep -q 'found: photos=1 ' shots/log.txt
+          grep -Eq 'played: .* video=([1-9]|0\.[1-9])' shots/log.txt
           # Moved, not erased: the photo has to be in the Recycle Bin.
           powershell -Command '((New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object Name); exit ((New-Object -ComObject Shell.Application).Namespace(10).Items().Count -eq 0)' | tee shots/recycle-bin.txt
           test -s shots/recycle-bin.txt
@@ -62,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked
       - run: tar -C target/release -czf rustyphotos-linux-x64.tar.gz rustyphotos
       - uses: actions/upload-artifact@v4

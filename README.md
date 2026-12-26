@@ -2,63 +2,73 @@
 
 # RustyPhotos
 
-All your photos on this computer, by date. No cloud, no account, no OneDrive.
+A fast photo app for Windows and Linux. Everything happens on your computer: no cloud, no account, no OneDrive.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/gallery-light.jpg">
-  <img src="assets/gallery-dark.jpg" alt="The gallery: photos grouped by month, folders on the left">
+  <img src="assets/gallery-dark.jpg" alt="The gallery: photos grouped by month, albums and folders on the left">
 </picture>
 
-![One photo, with a filmstrip below and a soft glow of its colours around it](assets/photo.jpg)
+![One photo, with a filmstrip below and a soft glow of its colors around it](assets/photo.jpg)
+
+![Editing a photo: tools on top, filters on the right](assets/editor.jpg)
+
+![Moments: a large card "One year ago today" above cards for trips and seasons](assets/moments.jpg)
 
 > Early version for Windows 10 and 11 and Linux. Please [report](https://github.com/chihabMe/rustyphotos/issues) what breaks on your computer.
 
+## How fast
+
+With 10,000 photos the window is there after 0.13 seconds and all visible photos after 0.2. Scrolling stays
+at 60 pictures per second. When you do nothing, it uses no processor time. Measured on a 2021 laptop
+(Ryzen 5 5500U) running on battery in power saving mode, with previews made before.
+
 ## What it does
 
-- Shows every photo and video in your folders on one page, grouped by month
-- Years on the right edge: drag there to jump through time
-- Light and dark, like your system or as you choose
-- Camera, lens, exposure and size of every photo, one key away
-- Opens iPhone photos (HEIC) without buying or installing anything
-- Imports new photos from a memory card or phone folder, sorted by month. It skips what you already have and never deletes anything from the card
-- Zoom, rotate the view, slideshow
-- Sorts by date taken or date changed
-- Moves photos to the Recycle Bin / Trash, and only after asking
-- Skips damaged files instead of crashing
+**Find photos**
+- All photos and videos by month, with a year bar to jump through time
+- Search by place, date, person, folder or file name
+- Favorites, albums, and filters for kind, shape and size
+- Moments: this day in other years, trips, seasons
+- People: finds faces and puts photos of the same person together. It asks before it starts
 
-RustyPhotos never changes your photo files, and it has no code that connects to the internet.
+**Look at photos**
+- Zoom, slideshow, full screen, and up to four photos side by side
+- Camera, lens, exposure, histogram, and the place on a map
+- Select and copy text in photos
+- Plays videos and shortens them. Makes videos from your photos
+- Print, share (Windows), open with another program, set as background or lock screen
 
-Opens JPEG, HEIC, PNG, WebP, GIF (first frame), BMP, TIFF and ICO. Videos appear in the gallery and
-play in your usual video player.
+**Edit photos**
+- Crop to common shapes, straighten, turn, mirror
+- One-click improvement, eleven sliders, eighteen filters
+- Put up to three lamps into a photo
+- Blur, remove or replace the background
+- Erase things you do not want in the picture
+- Pen, marker, arrows, shapes and text
+- Enlarge small photos up to 8 times
+
+**Your files stay yours**
+- Saving makes a copy. If you choose to replace a photo, the old version goes to the Recycle Bin / Trash
+- Nothing is deleted without asking, and it goes to the bin
+- The program has no code that connects to the internet. Faces, text, places and maps are all worked out on this computer
+- Import from memory cards, sorted by month, without touching the card
+
+Opens JPEG, HEIC (iPhone), PNG, WebP, GIF, SVG, BMP, TIFF and ICO, the previews inside raw files (DNG, CR2,
+CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW), and common video files.
 
 ## Keys
 
-| Gallery | |
-|---|---|
-| Arrows or `h` `j` `k` `l` | Move |
-| `Enter` or `Space` | Open photo |
-| `gg` / `G` | Newest / oldest |
-| `+` / `-` or `Ctrl` + wheel | Larger / smaller photos |
-| `B` | Show or hide the folders |
-| `S` | Slideshow |
-| `Delete` | Move to the Recycle Bin / Trash |
-| `F5` / `F11` | Look for new photos / full screen |
-
-| Photo | |
-|---|---|
-| Left / right or `h` `l` | Previous / next |
-| `+` `-` `0` `1` | Zoom in, out, fit, actual size |
-| `R` / `Shift+R` | Rotate the view |
-| `I` | Details |
-| `F` | Full screen |
-| `Enter` | Play a video |
-| `Esc` or `Q` | Back |
+`F1` shows them all. The most useful: arrows or `h` `j` `k` `l` to move, `Enter` to open, `Esc` to go back,
+`E` to edit, `D` for favorite, `X` to select, `/` to search, `I` for details, `S` for a slideshow.
 
 ## Get it
 
 The [releases page](https://github.com/chihabMe/rustyphotos/releases) has a Windows installer, a single
 `rustyphotos.exe` that runs without installing, and a Linux build. Windows may warn that the publisher is
 unknown, because the program is not signed yet.
+
+On Linux, videos need `ffmpeg`, and selecting text needs `tesseract`.
 
 ## Build it
 
@@ -79,15 +89,19 @@ rustyphotos --data FOLDER   keep settings and previews in FOLDER (portable)
 
 ## Not there yet
 
-- Raw photos (they are imported, but not shown)
+- Developing raw files: only the preview from the camera is shown
+- HDR photos look like normal photos
 - Phones connected by cable that do not appear as a drive or folder
-- Videos show a picture on Linux only when `ffmpeg` is installed
-- Search, albums and editing
+- Enlarging is slow without a fast processor: about a minute for a photo of 0.7 megapixels on the laptop above
+- Anything that needs a server: cloud storage, web image search, pictures made from a description
 
 ## License
 
 MIT. Not affiliated with Microsoft.
 
-The program contains the [Inter](https://rsms.me/inter/) font (SIL Open Font License) and icons from
-[Lucide](https://lucide.dev) (ISC). `rustyphotos --licenses` prints the full texts. The photos in the
-pictures above are from [Unsplash](https://unsplash.com).
+The program contains the [Inter](https://rsms.me/inter/) font, icons from [Lucide](https://lucide.dev), names
+of towns from [GeoNames](https://www.geonames.org) (CC BY 4.0), coastlines from
+[Natural Earth](https://www.naturalearthdata.com), and the neural networks
+[U2-Net-P](https://github.com/xuebinqin/U-2-Net), [YuNet and SFace](https://github.com/opencv/opencv_zoo) and
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN). `rustyphotos --licenses` prints all credits and
+licences. The photos in the pictures above are from [Unsplash](https://unsplash.com).

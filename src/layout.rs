@@ -41,9 +41,9 @@ pub fn aspect(p: &Photo) -> f32 {
 }
 
 /// Newest first. The path breaks ties so the order never jumps around.
-pub fn sort(photos: &[Photo], keep: impl Fn(&Photo) -> bool, by: SortBy) -> Vec<u32> {
+pub fn sort(photos: &[Photo], keep: impl Fn(usize, &Photo) -> bool, by: SortBy) -> Vec<u32> {
     let mut v: Vec<u32> = (0..photos.len() as u32)
-        .filter(|i| keep(&photos[*i as usize]))
+        .filter(|i| keep(*i as usize, &photos[*i as usize]))
         .collect();
     v.sort_unstable_by(|a, b| {
         let (a, b) = (&photos[*a as usize], &photos[*b as usize]);
@@ -187,6 +187,7 @@ mod tests {
             w,
             h,
             orientation: 1,
+            ..Default::default()
         }
     }
     fn many(n: i64) -> Vec<Photo> {
@@ -207,7 +208,7 @@ mod tests {
         for width in [320.0, 1000.0, 2500.0] {
             let l = arrange(
                 &p,
-                sort(&p, |_| true, SortBy::Taken),
+                sort(&p, |_, _| true, SortBy::Taken),
                 SortBy::Taken,
                 width,
                 200.0,
@@ -232,7 +233,7 @@ mod tests {
     #[test]
     fn full_months_have_no_holes() {
         let p = many(600);
-        let order = sort(&p, |_| true, SortBy::Taken);
+        let order = sort(&p, |_, _| true, SortBy::Taken);
         let l = arrange(&p, order, SortBy::Taken, 1000.0, 180.0);
         for r in &l.rows {
             let (_, x, w) = l.cells(&p, r).last().unwrap();
@@ -244,15 +245,15 @@ mod tests {
     #[test]
     fn newest_first() {
         let p = many(50);
-        assert_eq!(sort(&p, |_| true, SortBy::Taken)[0], 49);
+        assert_eq!(sort(&p, |_, _| true, SortBy::Taken)[0], 49);
     }
 
     #[test]
     fn taken_date_wins_unless_sorting_by_modified() {
         let mut p = many(2);
         p[0].taken = Some(2_000_000_000);
-        assert_eq!(sort(&p, |_| true, SortBy::Taken), [0, 1]);
-        assert_eq!(sort(&p, |_| true, SortBy::Modified), [1, 0]);
+        assert_eq!(sort(&p, |_, _| true, SortBy::Taken), [0, 1]);
+        assert_eq!(sort(&p, |_, _| true, SortBy::Modified), [1, 0]);
     }
 
     #[test]
@@ -260,7 +261,7 @@ mod tests {
         let p = many(200);
         let l = arrange(
             &p,
-            sort(&p, |_| true, SortBy::Taken),
+            sort(&p, |_, _| true, SortBy::Taken),
             SortBy::Taken,
             1000.0,
             200.0,
@@ -276,7 +277,7 @@ mod tests {
         let p = many(1000);
         let l = arrange(
             &p,
-            sort(&p, |_| true, SortBy::Taken),
+            sort(&p, |_, _| true, SortBy::Taken),
             SortBy::Taken,
             900.0,
             180.0,

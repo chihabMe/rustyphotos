@@ -4,8 +4,8 @@
 //! RUSTYPHOTOS_PROBE=log      print start-up times
 //! RUSTYPHOTOS_PROBE=scroll   also scroll for ten seconds, print frame times and quit
 //! RUSTYPHOTOS_SCRIPT=FILE    act out a file with one command per line, positions in percent:
-//!   wait MS | move X Y | click X Y | double X Y | drag X Y X2 Y2 | wheel N | key NAME [shift]
-//!   import FOLDER | state NAME | shot FILE.png | quit
+//!   wait MS | move X Y | click X Y | double X Y | drag X Y X2 Y2 | wheel N | key NAME [shift|ctrl]
+//!   right X Y | ctrlclick X Y | shiftclick X Y | type TEXT | copy | import FOLDER | state NAME | shot FILE.png | quit
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -37,9 +37,10 @@ pub struct Probe {
 enum Step {
     Wait(u64),
     Move(f32, f32),
-    Button(bool),
+    Button(egui::PointerButton, bool, Modifiers),
+    Event(Event),
     Wheel(f32),
-    Key(Key, bool, bool),
+    Key(Key, bool, Modifiers),
     Import(PathBuf),
     State(String),
     Shot(PathBuf),
@@ -172,12 +173,16 @@ impl Probe {
                 self.mouse = r.min + vec2(x, y) * r.size() / 100.0;
                 events.push(Event::PointerMoved(self.mouse));
             }
-            Step::Button(pressed) => events.push(Event::PointerButton {
-                pos: self.mouse,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers,
-            }),
+            Step::Button(button, pressed, modifiers) => {
+                events.push(Event::ModifiersChanged(modifiers));
+                events.push(Event::PointerButton {
+                    pos: self.mouse,
+                    button,
+                    pressed,
+                    modifiers,
+                });
+            }
+            Step::Event(e) => events.push(e),
             Step::Wheel(n) => events.push(Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Line,
                 delta: vec2(0.0, n),
@@ -185,13 +190,16 @@ impl Probe {
                 source: egui::MouseWheelSource::Unknown,
                 modifiers,
             }),
-            Step::Key(key, pressed, shift) => events.push(Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: if shift { Modifiers::SHIFT } else { modifiers },
-            }),
+            Step::Key(key, pressed, modifiers) => {
+                events.push(Event::ModifiersChanged(modifiers));
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
             Step::Import(dir) => self.import = Some(dir),
             Step::State(name) => println!("{name}: {} blank={}", state(), self.blank_now),
             Step::Shot(path) => ctx.request_screenshot(move |img| {
@@ -205,6 +213,12 @@ impl Probe {
     }
 }
 
+const CTRL: Modifiers = Modifiers {
+    ctrl: true,
+    command: true,
+    ..Modifiers::NONE
+};
+
 fn read_script(file: std::ffi::OsString) -> VecDeque<Step> {
     let text = std::fs::read_to_string(file).expect("script");
     let mut out = VecDeque::new();
@@ -216,7 +230,8 @@ fn read_script(file: std::ffi::OsString) -> VecDeque<Step> {
         let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
         let n: Vec<f32> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
         let click = |out: &mut VecDeque<Step>| {
-            out.extend([Step::Button(true), Step::Button(false)]);
+            let (b, m) = (egui::PointerButton::Primary, Modifiers::NONE);
+            out.extend([Step::Button(b, true, m), Step::Button(b, false, m)]);
         };
         match what {
             "wait" => out.push_back(Step::Wait(n[0] as u64)),
@@ -228,21 +243,37 @@ fn read_script(file: std::ffi::OsString) -> VecDeque<Step> {
                     click(&mut out);
                 }
             }
+            "right" | "ctrlclick" | "shiftclick" => {
+                let (b, m) = match what {
+                    "right" => (egui::PointerButton::Secondary, Modifiers::NONE),
+                    "ctrlclick" => (egui::PointerButton::Primary, CTRL),
+                    _ => (egui::PointerButton::Primary, Modifiers::SHIFT),
+                };
+                out.push_back(Step::Move(n[0], n[1]));
+                out.extend([Step::Button(b, true, m), Step::Button(b, false, m)]);
+            }
+            "type" => out.push_back(Step::Event(Event::Text(rest.into()))),
+            "copy" => out.push_back(Step::Event(Event::Copy)),
             "drag" => {
-                out.extend([Step::Move(n[0], n[1]), Step::Button(true)]);
+                let (b, m) = (egui::PointerButton::Primary, Modifiers::NONE);
+                out.extend([Step::Move(n[0], n[1]), Step::Button(b, true, m)]);
                 for i in 1..=10 {
                     let t = i as f32 / 10.0;
                     let at = |a: f32, b: f32| a + (b - a) * t;
                     out.push_back(Step::Move(at(n[0], n[2]), at(n[1], n[3])));
                 }
-                out.push_back(Step::Button(false));
+                out.push_back(Step::Button(b, false, m));
             }
             "wheel" => out.push_back(Step::Wheel(n[0])),
             "key" => {
-                let (name, shift) = rest.split_once(' ').unwrap_or((rest, ""));
+                let (name, with) = rest.split_once(' ').unwrap_or((rest, ""));
                 let key = Key::from_name(name).unwrap_or_else(|| panic!("unknown key {name}"));
-                let shift = shift == "shift";
-                out.extend([Step::Key(key, true, shift), Step::Key(key, false, shift)]);
+                let m = match with {
+                    "shift" => Modifiers::SHIFT,
+                    "ctrl" => CTRL,
+                    _ => Modifiers::NONE,
+                };
+                out.extend([Step::Key(key, true, m), Step::Key(key, false, m)]);
             }
             "import" => out.push_back(Step::Import(rest.into())),
             "state" => out.push_back(Step::State(rest.into())),

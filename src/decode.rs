@@ -8,13 +8,7 @@ use fast_image_resize as fir;
 use fir::images::Image as FirImage;
 use image::ImageDecoder;
 
-/// 8-bit RGBA pixels, rotated the right way up.
-#[derive(Clone)]
-pub struct Pixels {
-    pub w: u32,
-    pub h: u32,
-    pub data: Vec<u8>,
-}
+pub use rustyphotos_engine::pixels::{Pixels, orient, resized};
 
 /// Decode so the result fits inside `max_w` x `max_h`. Never enlarges.
 pub fn load(path: &Path, orientation: u8, max_w: u32, max_h: u32) -> Result<Pixels, String> {
@@ -56,7 +50,13 @@ fn load_inner(
         (max_w, max_h)
     };
     let file = std::fs::read(path).map_err(|e| e.to_string())?;
-    let raw = if is_heic(&file) {
+    let raw = if crate::raw::is_raw(path) {
+        let photo = crate::raw::photo(&file).ok_or("this camera file has no picture inside")?;
+        load_jpeg(photo, mw, mh).ok_or("this camera file is damaged")?
+    } else if crate::raw::is_svg(path) {
+        let p = rustyphotos_engine::svg::load(&file, mw.min(4096), mh.min(4096));
+        return p.ok_or_else(|| "this drawing is damaged".to_owned());
+    } else if is_heic(&file) {
         load_heic(&file)?
     } else {
         match load_jpeg(&file, mw, mh) {
@@ -318,36 +318,6 @@ fn shrink(p: Raw, mw: u32, mh: u32, slack: f64) -> Result<Raw, String> {
         data: dst.into_vec(),
         icc,
     })
-}
-
-/// Apply an EXIF orientation.
-pub fn orient(p: Pixels, o: u8) -> Pixels {
-    if !(2..=8).contains(&o) {
-        return p;
-    }
-    let (w, h) = (p.w as usize, p.h as usize);
-    let (nw, nh) = if o >= 5 { (h, w) } else { (w, h) };
-    let mut data = vec![0u8; p.data.len()];
-    for y in 0..nh {
-        for x in 0..nw {
-            let (sx, sy) = match o {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (y, h - 1 - x),
-                7 => (w - 1 - y, h - 1 - x),
-                _ => (w - 1 - y, x),
-            };
-            let (s, d) = ((sy * w + sx) * 4, (y * nw + x) * 4);
-            data[d..d + 4].copy_from_slice(&p.data[s..s + 4]);
-        }
-    }
-    Pixels {
-        w: nw as u32,
-        h: nh as u32,
-        data,
-    }
 }
 
 #[cfg(test)]

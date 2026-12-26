@@ -209,9 +209,74 @@ impl Pose {
     }
 }
 
-/// Points per photo pixel when the photo fits. Small photos are not enlarged past 1:1 points.
+/// Points per photo pixel when the photo fits. Small photos are not enlarged past 1:1 points,
+/// except for icons and pixel art, which would be hard to see.
 pub fn fit(area: Rect, size: Vec2) -> f32 {
-    (area.width() / size.x).min(area.height() / size.y).min(1.0)
+    let most = match size.max_elem() {
+        s if s <= 64.0 => 6.0,
+        s if s <= 160.0 => 3.0,
+        _ => 1.0,
+    };
+    (area.width() / size.x)
+        .min(area.height() / size.y)
+        .min(most)
+}
+
+/// How much there is of every brightness, for red, green and blue, from 0 to 1.
+#[derive(Clone)]
+pub struct Bars([[f32; 64]; 3]);
+
+impl Default for Bars {
+    fn default() -> Bars {
+        Bars([[0.0; 64]; 3])
+    }
+}
+
+pub fn histogram(p: &Pixels) -> Bars {
+    let all = rustyphotos::edit::histogram(p);
+    let mut out = Bars::default();
+    for (o, a) in out.0.iter_mut().zip(&all) {
+        for (v, four) in o.iter_mut().zip(a.chunks_exact(4)) {
+            *v = four.iter().sum::<u32>() as f32;
+        }
+    }
+    // Pure black and white would make everything else flat.
+    let top = out
+        .0
+        .iter()
+        .flat_map(|c| &c[1..63])
+        .copied()
+        .fold(1.0, f32::max);
+    let show = |v: &mut f32| *v = (*v / top).min(1.0).sqrt();
+    out.0.iter_mut().flatten().for_each(show);
+    out
+}
+
+pub fn draw_bars(p: &egui::Painter, r: Rect, b: &Bars) {
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(70));
+    let r = r.shrink2(vec2(8.0, 6.0));
+    let step = r.width() / 63.0;
+    let colors = [(230, 70, 70), (80, 200, 100), (80, 130, 245)];
+    for (c, (red, green, blue)) in b.0.iter().zip(colors) {
+        let mut m = Mesh::default();
+        let mut line = Vec::with_capacity(64);
+        for (i, v) in c.iter().enumerate() {
+            let x = r.left() + i as f32 * step;
+            let top = pos2(x, r.bottom() - v * r.height());
+            m.colored_vertex(top, Color32::from_rgba_unmultiplied(red, green, blue, 70));
+            let low = Color32::from_rgba_unmultiplied(red, green, blue, 25);
+            m.colored_vertex(pos2(x, r.bottom()), low);
+            line.push(top);
+        }
+        for i in 0..63 {
+            let a = i * 2;
+            m.add_triangle(a, a + 1, a + 2);
+            m.add_triangle(a + 1, a + 2, a + 3);
+        }
+        p.add(m);
+        let c = Color32::from_rgba_unmultiplied(red, green, blue, 200);
+        p.add(egui::Shape::line(line, egui::Stroke::new(1.2, c)));
+    }
 }
 
 pub fn paint(p: &egui::Painter, tex: &TextureHandle, pose: Pose, alpha: f32) {
@@ -327,11 +392,14 @@ pub struct Request {
 pub struct Loaded {
     pub tex: TextureHandle,
     pub glow: TextureHandle,
+    pub bars: Bars,
+    /// The corners cannot be seen through.
+    pub solid: bool,
     pub full: bool,
     used: u64,
 }
 
-type Answer = (Request, Result<(Pixels, Pixels), String>);
+type Answer = (Request, Result<(Pixels, Pixels, Bars), String>);
 
 /// Loads large photos on two threads and keeps the last few ready.
 pub struct Loader {
@@ -369,8 +437,8 @@ impl Loader {
                         decode::load_about(&r.path, r.orientation, r.max.0, r.max.1)
                     };
                     let p = p.map(|p| {
-                        let g = glow(&p);
-                        (p, g)
+                        let (g, b) = (glow(&p), histogram(&p));
+                        (p, g, b)
                     });
                     if tx.send((r, p)).is_err() {
                         return;
@@ -395,9 +463,22 @@ impl Loader {
         while let Ok((r, p)) = self.rx.try_recv() {
             self.asked.retain(|a| *a != r);
             match p {
-                Ok((p, g)) => {
+                Ok((p, g, bars)) => {
+                    // The pixels of small pictures should stay squares.
+                    let mut how = egui::TextureOptions::LINEAR;
+                    if p.w.max(p.h) <= 160 {
+                        how.magnification = egui::TextureFilter::Nearest;
+                    }
+                    let (w, n) = (p.w as usize, p.data.len() / 4);
+                    let corners = [0, w - 1, n - w, n - 1];
+                    let solid = corners.iter().all(|i| p.data[i * 4 + 3] == 255);
                     let load = |name: &str, p: &Pixels| {
-                        ctx.load_texture(name, color_image(p), egui::TextureOptions::LINEAR)
+                        let how = if name == "glow" {
+                            egui::TextureOptions::LINEAR
+                        } else {
+                            how
+                        };
+                        ctx.load_texture(name, color_image(p), how)
                     };
                     let (tex, glow) = (load("photo", &p), load("glow", &g));
                     self.ready.insert(
@@ -405,6 +486,8 @@ impl Loader {
                         Loaded {
                             tex,
                             glow,
+                            bars,
+                            solid,
                             full: r.full,
                             used: self.clock,
                         },

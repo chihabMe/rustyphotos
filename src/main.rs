@@ -43,6 +43,11 @@ fn main() -> eframe::Result {
                     "Lucide icons\n\n{}",
                     include_str!("../assets/icons-LICENSE.txt")
                 );
+                println!("{}", include_str!("../assets/THIRD-PARTY.txt"));
+                println!(
+                    "Rust packages\n\n{}",
+                    include_str!("../assets/packages.txt")
+                );
                 return Ok(());
             }
             Some("--data") => {

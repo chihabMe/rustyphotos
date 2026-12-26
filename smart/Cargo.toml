@@ -1,0 +1,14 @@
+[package]
+name = "rustyphotos-smart"
+version = "0.3.0"
+edition = "2024"
+description = "Small neural networks of RustyPhotos: subjects, faces and enlarging. Everything runs on this computer."
+license = "MIT"
+
+[dependencies]
+rustyphotos-engine = { path = "../engine" }
+rten = "0.28"
+rten-tensor = "0.28"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

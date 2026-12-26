@@ -47,6 +47,54 @@ pub mod icon {
     pub const PLUS: char = '\u{e140}';
     pub const MINUS: char = '\u{e11f}';
     pub const FILE: char = '\u{e31c}';
+    pub const HEART: char = '\u{e0f5}';
+    pub const SEARCH: char = '\u{e154}';
+    pub const CROP: char = '\u{e0af}';
+    pub const EDIT: char = '\u{e1f8}';
+    pub const PRINT: char = '\u{e144}';
+    pub const SHARE: char = '\u{e159}';
+    pub const COPY: char = '\u{e0a2}';
+    pub const AUTO: char = '\u{e35a}';
+    pub const TUNE: char = '\u{e299}';
+    pub const FILTERS: char = '\u{e1dc}';
+    pub const TEXT: char = '\u{e197}';
+    pub const ERASE: char = '\u{e28e}';
+    pub const FLIP: char = '\u{e361}';
+    pub const FLIP_DOWN: char = '\u{e363}';
+    pub const UNDO: char = '\u{e2a0}';
+    pub const REDO: char = '\u{e29f}';
+    pub const MORE: char = '\u{e0ba}';
+    pub const PEOPLE: char = '\u{e472}';
+    pub const PERSON: char = '\u{e46c}';
+    pub const MOMENTS: char = '\u{e416}';
+    pub const ALBUM: char = '\u{e54d}';
+    pub const LIGHT: char = '\u{e2d7}';
+    pub const SCAN: char = '\u{e53c}';
+    pub const OUTSIDE: char = '\u{e0bd}';
+    pub const WALLPAPER: char = '\u{e5cf}';
+    pub const LOCK: char = '\u{e10e}';
+    pub const COMPARE: char = '\u{e09c}';
+    pub const SAVE: char = '\u{e150}';
+    pub const ARROW: char = '\u{e497}';
+    pub const CIRCLE: char = '\u{e07a}';
+    pub const SQUARE: char = '\u{e16a}';
+    pub const MARKER: char = '\u{e0f7}';
+    pub const BRUSH: char = '\u{e1d2}';
+    pub const SUBJECT: char = '\u{e29d}';
+    pub const PAST: char = '\u{e1f4}';
+    pub const FILTER: char = '\u{e464}';
+    pub const RESIZE: char = '\u{e2eb}';
+    pub const SOUND: char = '\u{e1aa}';
+    pub const MUTE: char = '\u{e1ab}';
+    pub const ROTATE_LEFT: char = '\u{e14b}';
+    pub const DOWN: char = '\u{e071}';
+    pub const RENAME: char = '\u{e264}';
+    pub const ENLARGE: char = '\u{e63b}';
+    pub const LINE: char = '\u{e11f}';
+    pub const DROP: char = '\u{e0b8}';
+    pub const PIPETTE: char = '\u{e13e}';
+    pub const SCISSORS: char = '\u{e151}';
+    pub const RESET: char = '\u{e14b}';
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -490,4 +538,270 @@ pub fn menu_item(ui: &mut Ui, look: &Look, label: &str, on: bool) -> bool {
         draw_icon(p, at, icon::CHECK, 16.0, look.accent);
     }
     resp.clicked()
+}
+
+/// One line of a menu with an icon in front and the key that does the same at the end.
+pub fn menu_entry(ui: &mut Ui, look: &Look, c: char, label: &str, key: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(236.0, 33.0), Sense::click());
+    named(&resp, label);
+    let p = ui.painter();
+    let danger = c == icon::TRASH;
+    if resp.hovered() {
+        let back = if danger {
+            look.danger.gamma_multiply(0.16)
+        } else {
+            look.hover
+        };
+        p.rect_filled(r, 8.0, back);
+    }
+    let color = match (danger, resp.hovered()) {
+        (true, true) => look.danger,
+        (_, true) => look.text,
+        _ => look.dim,
+    };
+    draw_icon(p, r.left_center() + vec2(18.0, 0.0), c, 16.0, color);
+    let text = if danger && resp.hovered() {
+        look.danger
+    } else {
+        look.text
+    };
+    let at = r.left_center() + vec2(37.0, 0.0);
+    write(p, at, Align2::LEFT_CENTER, label, 13.5, REGULAR, text);
+    let at = r.right_center() - vec2(11.0, 0.0);
+    write(p, at, Align2::RIGHT_CENTER, key, 11.5, REGULAR, look.faint);
+    resp.clicked()
+}
+
+pub fn menu_line(ui: &mut Ui, look: &Look) {
+    let (r, _) = ui.allocate_exact_size(vec2(236.0, 7.0), Sense::hover());
+    let r = Rect::from_center_size(r.center(), vec2(r.width() - 16.0, 1.0));
+    ui.painter().rect_filled(r, 0.0, look.line);
+}
+
+/// A single line to type into.
+pub fn text_field(
+    ui: &mut Ui,
+    look: &Look,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> Response {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let mut inner = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r.shrink2(vec2(12.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let back = ui.painter().add(Shape::Noop);
+    let edit = egui::TextEdit::singleline(value)
+        .frame(egui::Frame::NONE)
+        .font(FontId::proportional(14.0))
+        .text_color(look.text)
+        .hint_text(egui::RichText::new(hint).color(look.faint))
+        .desired_width(f32::INFINITY);
+    let resp = inner.add(edit);
+    let on = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("on"), resp.has_focus(), 0.14);
+    let s = Stroke::new(1.0 + 0.6 * on, look.line.lerp_to_gamma(look.accent, on));
+    ui.painter().set(
+        back,
+        Shape::Rect(egui::epaint::RectShape::new(
+            r,
+            10.0,
+            look.text.gamma_multiply(0.05),
+            s,
+            StrokeKind::Inside,
+        )),
+    );
+    resp
+}
+
+/// A filled heart. The font only has the outline.
+pub fn heart(p: &Painter, at: Pos2, size: f32, color: Color32) {
+    let n = 36;
+    let edge: Vec<Pos2> = (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
+            let x = 16.0 * t.sin().powi(3);
+            let y =
+                13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+            at + vec2(x, -y - 2.0) * (size / 34.0)
+        })
+        .collect();
+    let mut m = Mesh::default();
+    m.colored_vertex(at, color);
+    edge.iter().for_each(|e| m.colored_vertex(*e, color));
+    (0..n).for_each(|i| m.add_triangle(0, 1 + i, 1 + (i + 1) % n));
+    p.add(m);
+    // The line has soft edges, which the mesh does not.
+    p.add(Shape::closed_line(edge, Stroke::new(1.0, color)));
+}
+
+/// Name on the left, value on the right, and a slider below. Returns true while it
+/// changes. A double click goes back to `rest`.
+pub fn wish(
+    ui: &mut Ui,
+    look: &Look,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    rest: f32,
+    shown: impl Fn(f32) -> String,
+) -> bool {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click_and_drag());
+    resp.widget_info(|| WidgetInfo::slider(true, f64::from(*value), label));
+    let (a, b) = (*range.start(), *range.end());
+    let track = Rect::from_min_max(
+        pos2(r.left() + 6.0, r.bottom() - 14.0),
+        pos2(r.right() - 6.0, r.bottom() - 11.0),
+    );
+    let mut changed = false;
+    if resp.double_clicked() {
+        changed = *value != rest;
+        *value = rest;
+    } else if let Some(m) = resp.interact_pointer_pos()
+        && (resp.dragged() || resp.clicked())
+    {
+        let t = ((m.x - track.left()) / track.width()).clamp(0.0, 1.0);
+        let mut new = a + (b - a) * t;
+        // The resting place is easy to hit.
+        if (new - rest).abs() < (b - a) * 0.012 {
+            new = rest;
+        }
+        changed = new != *value;
+        *value = new;
+    }
+    let x = |v: f32| track.left() + track.width() * ((v - a) / (b - a)).clamp(0.0, 1.0);
+    let h = ui
+        .ctx()
+        .animate_bool_responsive(resp.id, resp.hovered() || resp.dragged());
+    let p = ui.painter();
+    let set = (*value - rest).abs() > (b - a) * 0.002;
+    let color = look.dim.lerp_to_gamma(look.text, if set { 1.0 } else { h });
+    let y = r.top() + 11.0;
+    write(
+        p,
+        pos2(r.left() + 2.0, y),
+        Align2::LEFT_CENTER,
+        label,
+        13.0,
+        REGULAR,
+        color,
+    );
+    let color = if set { look.text } else { look.faint };
+    let s = shown(*value);
+    write(
+        p,
+        pos2(r.right() - 2.0, y),
+        Align2::RIGHT_CENTER,
+        &s,
+        12.0,
+        MEDIUM,
+        color,
+    );
+    p.rect_filled(track, 1.5, look.line.lerp_to_gamma(look.faint, 0.35));
+    let (from, to) = (x(rest), x(*value));
+    let done = Rect::from_min_max(
+        pos2(from.min(to), track.top()),
+        pos2(from.max(to), track.bottom()),
+    );
+    p.rect_filled(done, 1.5, look.accent);
+    if rest > a && rest < b {
+        let tick = Rect::from_center_size(pos2(from, track.center().y), vec2(1.5, 9.0));
+        p.rect_filled(tick, 0.0, look.faint);
+    }
+    let knob = pos2(to, track.center().y);
+    let ring = Stroke::new(1.0, look.shadow);
+    p.circle(knob, 6.0 + h, Color32::WHITE, ring);
+    changed
+}
+
+/// -1 to 1 as a number people know.
+pub fn hundred(v: f32) -> String {
+    match (v * 100.0).round() as i32 {
+        n if n > 0 => format!("+{n}"),
+        n if n < 0 => format!("−{}", -n),
+        _ => "0".into(),
+    }
+}
+
+pub fn percent(v: f32) -> String {
+    format!("{:.0} %", v * 100.0)
+}
+
+/// Icon above a word, for tools that need both.
+pub fn tile(ui: &mut Ui, look: &Look, c: char, label: &str, on: bool, size: Vec2) -> Response {
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
+    let h = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("on"), on, 0.14);
+    let p = ui.painter();
+    p.rect_filled(r, 10.0, look.text.gamma_multiply(0.05 + 0.05 * h));
+    p.rect_filled(r, 10.0, look.soft.gamma_multiply(t));
+    if t > 0.0 {
+        let s = Stroke::new(1.5, look.accent.gamma_multiply(t));
+        p.rect_stroke(r, 10.0, s, StrokeKind::Inside);
+    }
+    let color = look
+        .dim
+        .lerp_to_gamma(look.text, h)
+        .lerp_to_gamma(look.accent, t);
+    let c_at = r.center() - vec2(0.0, if label.is_empty() { 0.0 } else { 9.0 });
+    draw_icon(p, c_at, c, 18.0, color);
+    let g = line(p, label, 11.5, MEDIUM, look.text, r.width() - 8.0);
+    let at = pos2(r.center().x - g.size().x / 2.0, r.center().y + 6.0);
+    p.galley(at, g, look.text);
+    resp
+}
+
+pub const COLORS: [u32; 10] = [
+    0xffffff, 0x111113, 0xff3b30, 0xff9500, 0xffd60a, 0x34c759, 0x32ade6, 0x3478f6, 0xaf52de,
+    0xff5ea8,
+];
+
+/// Colours to choose from, and one of your own.
+pub fn swatches(ui: &mut Ui, look: &Look, value: &mut [u8; 3]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for c in COLORS {
+            let c = rgb(c);
+            let own = [c.r(), c.g(), c.b()];
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+            named(&resp, "Color");
+            let h = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+            let p = ui.painter();
+            let s = Stroke::new(1.0, look.text.gamma_multiply(0.25));
+            p.circle(r.center(), 9.5 + h, c, s);
+            if own == *value {
+                let s = Stroke::new(2.0, look.accent);
+                p.circle_stroke(r.center(), 12.0, s);
+            }
+            if resp.clicked() {
+                *value = own;
+                changed = true;
+            }
+        }
+        changed |= ui.color_edit_button_srgb(value).changed();
+    });
+    changed
+}
+
+/// Small heading inside a panel.
+pub fn caption(ui: &mut Ui, look: &Look, s: &str) {
+    ui.add_space(8.0);
+    paragraph(ui, s, 12.0, MEDIUM, look.faint);
+    ui.add_space(2.0);
+}
+
+/// How far something is, in a thin bar.
+pub fn progress(p: &Painter, look: &Look, track: Rect, t: f32) {
+    p.rect_filled(track, 2.0, look.line);
+    let w = (track.width() * t.clamp(0.0, 1.0)).max(4.0);
+    let bar = Rect::from_min_size(track.min, vec2(w, track.height()));
+    p.rect_filled(bar, 2.0, look.accent);
 }

@@ -1,11 +1,54 @@
 //! One photo, large. It grows out of its place in the gallery and returns there.
 
+use rustyphotos::moving::{self, Moving};
+use rustyphotos::player::Player;
+
 use super::*;
 
 const NIGHT: Look = Look::DARK;
 const WALL: Color32 = Color32::from_rgb(10, 10, 12);
 const INFO: f32 = 316.0;
 const FRAME: f32 = 54.0;
+
+/// A video that plays in the window.
+pub(super) struct Playing {
+    key: u128,
+    pub(super) player: Player,
+    tex: Option<TextureHandle>,
+    /// The part to keep, while the user is choosing it.
+    trim: Option<(f64, f64)>,
+    /// Which of the two ends is being moved, or 2 for the place itself.
+    grab: Option<usize>,
+    /// Too many jumps at once would only keep it from showing anything.
+    jumped: Instant,
+}
+
+/// A picture that moves by itself.
+pub(super) struct Loop {
+    key: u128,
+    moving: Moving,
+    tex: Option<TextureHandle>,
+    next: Instant,
+}
+
+/// Text found in a photo.
+pub(super) struct Reading {
+    key: u128,
+    words: Option<Vec<system::Word>>,
+    /// The first and last word of the selection, in the order the mouse went.
+    part: Option<(usize, usize)>,
+}
+
+/// Where the names of towns go on a map.
+type Names = Vec<(f32, f32, &'static str)>;
+
+/// What is told about a photo.
+#[derive(Clone, Default)]
+pub(super) struct Facts {
+    details: Details,
+    place: Option<String>,
+    map: Option<(TextureHandle, Names)>,
+}
 
 /// A closed photo on its way back into the gallery.
 pub(super) struct Leaving {
@@ -107,14 +150,18 @@ impl App {
         let Some(mut v) = self.viewer.take() else {
             return;
         };
+        self.viewing = true;
         let ctx = ui.ctx().clone();
         let area = ui.max_rect();
         let n = self.layout.order.len();
         let Some(photo) = self.photo_at(v.pos).cloned() else {
+            self.viewing = false;
             return;
         };
         let key = photo.key();
         let size = vec2(photo.w as f32, photo.h as f32);
+        // Small videos may be enlarged to fill the window. Small photos would only look bad.
+        let size = if photo.is_video() { size * 3.0 } else { size };
         let ppp = ctx.pixels_per_point();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let playing = v.slideshow.is_some();
@@ -186,7 +233,11 @@ impl App {
                 }
             }
         }
-        if resp.dragged() {
+        let selecting = self
+            .reading
+            .as_ref()
+            .is_some_and(|r| r.key == key && r.words.is_some());
+        if resp.dragged() && !selecting {
             v.pan += resp.drag_delta();
             if v.zoom > 1.01 {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -248,6 +299,7 @@ impl App {
                 t.tex.clone()
             }),
         };
+        let tex = self.moving_picture(&ctx, &photo, longest).or(tex);
         let since = v.shown_at.elapsed().as_secs_f32();
         let e = if v.before.is_some() {
             ease(since / step)
@@ -272,7 +324,8 @@ impl App {
         let shown = pose
             .moved(vec2(slide * (1.0 - e), 0.0))
             .scaled(closer(since));
-        if v.zoom <= 1.01 && !full {
+        let solid = self.loader.ready.get(&key).is_none_or(|l| l.solid);
+        if v.zoom <= 1.01 && !full && solid {
             shadow(&paint, shown, e * behind);
         }
         if let Some(t) = &tex {
@@ -287,8 +340,14 @@ impl App {
         let center = shown.center;
         if photo.is_video() {
             let over = resp.hover_pos().is_some_and(|m| shown.bounds().contains(m));
-            let h = ctx.animate_bool_responsive(egui::Id::unique("play"), over);
-            play_badge(&paint, center, 38.0 + 3.0 * h);
+            let still = !self.player.as_ref().is_some_and(|p| p.player.playing());
+            let t = ctx.animate_bool_with_time(egui::Id::unique("still"), still, 0.15);
+            if t > 0.0 {
+                let h = ctx.animate_bool_responsive(egui::Id::unique("play"), over);
+                let mut p = paint.clone();
+                p.set_opacity(t);
+                play_badge(&p, center, 38.0 + 3.0 * h);
+            }
             if over {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -304,13 +363,15 @@ impl App {
             let g = line(&paint, &s, 14.0, REGULAR, NIGHT.text, stage.width() - 40.0);
             paint.galley(center + vec2(-g.size().x / 2.0, 14.0), g, NIGHT.text);
         }
+        self.read_words(ui, &resp, &paint, key, shown, v.turns());
 
         // Controls, hidden when the mouse rests anywhere but on them.
         let mut act = Act {
-            play: photo.is_video() && resp.clicked(),
+            play: photo.is_video() && resp.clicked() && self.ask.is_none(),
             ..Default::default()
         };
-        let awake = v.last_move.elapsed() < HIDE_CONTROLS || (v.on_controls && !playing);
+        let resting = selecting || egui::Popup::is_any_open(&ctx) || self.ask.is_some();
+        let awake = v.last_move.elapsed() < HIDE_CONTROLS || (v.on_controls || resting) && !playing;
         let vis = ctx.animate_bool_with_time(egui::Id::unique("controls"), awake, 0.22) * behind;
         if panel > 1.0 {
             self.info_panel(ui, area.with_min_x(area.right() - panel), &photo, behind);
@@ -328,8 +389,12 @@ impl App {
             ctx.request_repaint_after(HIDE_CONTROLS);
         }
 
-        // Keys. None of them work while the delete question is open.
-        if self.delete.is_none() {
+        // Keys. None of them work while a question is open.
+        let free = self.ask.is_none() && !ctx.egui_wants_keyboard_input();
+        if free {
+            if photo.is_video() && pressed(&ctx, &[Key::Space]).is_some() {
+                act.play = true;
+            }
             let hit = |keys: &[Key]| pressed(&ctx, keys).is_some();
             if hit(&[
                 Key::ArrowRight,
@@ -337,8 +402,8 @@ impl App {
                 Key::J,
                 Key::ArrowDown,
                 Key::PageDown,
-                Key::Space,
-            ]) {
+            ]) || !photo.is_video() && hit(&[Key::Space])
+            {
                 act.go = Some(v.pos + 1);
             } else if hit(&[Key::ArrowLeft, Key::H, Key::K, Key::ArrowUp, Key::PageUp]) {
                 act.go = v.pos.checked_sub(1);
@@ -361,13 +426,15 @@ impl App {
             }
             act.info |= hit(&[Key::I]);
             act.slideshow |= hit(&[Key::S]);
-            act.close |= hit(&[Key::Escape, Key::Q]);
+            act.read |= hit(&[Key::T]) && !photo.is_video();
+            if hit(&[Key::Escape]) && self.reading.is_some() {
+                self.reading = None;
+            } else {
+                act.close |= hit(&[Key::Escape, Key::Q]);
+            }
             if hit(&[Key::Enter]) {
                 act.play |= photo.is_video();
                 act.close |= !photo.is_video();
-            }
-            if hit(&[Key::Delete]) {
-                self.delete = Some(photo.path.clone());
             }
         }
         if act.zoom > 0.0 {
@@ -391,7 +458,7 @@ impl App {
         let wait = Duration::from_secs_f32(self.settings.slideshow_seconds.clamp(1.0, 600.0));
         if let Some(t) = v.slideshow {
             let now = Instant::now();
-            if self.delete.is_some() || act.go.is_some() {
+            if self.ask.is_some() || act.go.is_some() || self.editor.is_some() {
                 v.slideshow = Some(now + wait);
             } else if now >= t {
                 // Videos are skipped, because nothing would move.
@@ -421,18 +488,426 @@ impl App {
             self.selected = Some(p);
             ctx.request_repaint();
         }
+        self.viewing = false;
         self.viewer = Some(v);
-        if act.play
-            && let Err(e) = open::that_detached(&photo.path)
-        {
-            self.say(format!("Could not start the video player: {e}"));
+        if act.play {
+            self.play(&ctx, &photo, stage.size() * ppp);
+        }
+        if act.read {
+            self.read(&ctx, &photo);
+        }
+        if act.edit {
+            self.edit(&ctx, &photo.path);
+        }
+        if act.love {
+            self.favorite(std::slice::from_ref(&photo.path));
+        }
+        if act.delete {
+            self.ask_delete(vec![photo.path.clone()]);
         }
         if act.slideshow {
             self.toggle_slideshow(&ctx);
         }
+        if free {
+            self.action_keys(&ctx);
+        }
         if act.close {
             self.close_viewer(&ctx);
         }
+    }
+
+    // ---- videos and moving pictures -------------------------------------
+
+    fn play(&mut self, ctx: &egui::Context, photo: &Photo, room: Vec2) {
+        let key = photo.key();
+        if let Some(p) = self.player.as_mut().filter(|p| p.key == key) {
+            p.player.toggle();
+            return;
+        }
+        let size = vec2(photo.w as f32, photo.h as f32);
+        let s = (room.x.min(1920.0) / size.x)
+            .min(room.y.min(1200.0) / size.y)
+            .min(1.0);
+        let size = ((size.x * s) as u32, (size.y * s) as u32);
+        let c = ctx.clone();
+        match Player::open(&photo.path, size, self.settings.muted, move || {
+            c.request_repaint()
+        }) {
+            Ok(player) => {
+                self.player = Some(Playing {
+                    key,
+                    player,
+                    tex: None,
+                    trim: None,
+                    grab: None,
+                    jumped: Instant::now(),
+                })
+            }
+            // There may still be another program that can.
+            Err(e) => match open::that_detached(&photo.path) {
+                Ok(()) => {}
+                Err(_) => self.say(format!("Could not play it: {e}")),
+            },
+        }
+    }
+
+    /// The newest picture of a video or animation, if this is one.
+    fn moving_picture(
+        &mut self,
+        ctx: &egui::Context,
+        photo: &Photo,
+        max: u32,
+    ) -> Option<TextureHandle> {
+        let key = photo.key();
+        let linear = egui::TextureOptions::LINEAR;
+        let put = |tex: &mut Option<TextureHandle>, p: &Pixels| {
+            let img = viewer::color_image(p);
+            match tex {
+                Some(t) => t.set(img, linear),
+                None => *tex = Some(ctx.load_texture("moving", img, linear)),
+            }
+        };
+        if self.player.as_ref().is_some_and(|p| p.key != key) {
+            self.player = None;
+        }
+        if let Some(p) = &mut self.player {
+            if let Some(img) = p.player.picture() {
+                put(&mut p.tex, &img);
+            }
+            return p.tex.clone();
+        }
+        if !moving::may_move(&photo.path) {
+            self.moving = None;
+            return None;
+        }
+        if self.moving.as_ref().is_none_or(|m| m.key != key) {
+            let c = ctx.clone();
+            self.moving = Some(Loop {
+                key,
+                moving: Moving::open(&photo.path, max, move || c.request_repaint()),
+                tex: None,
+                next: Instant::now(),
+            });
+        }
+        let m = self.moving.as_mut()?;
+        let now = Instant::now();
+        if now >= m.next
+            && let Some(f) = m.moving.next()
+        {
+            put(&mut m.tex, &f.pixels);
+            // Keep to the clock, but do not hurry after a pause.
+            m.next = (m.next + f.time).max(now);
+        }
+        if m.tex.is_some() {
+            ctx.request_repaint_after(m.next.saturating_duration_since(now));
+        }
+        m.tex.clone()
+    }
+
+    /// Play, time, sound and shortening.
+    fn video_bar(&mut self, ui: &mut Ui, r: Rect, photo: &Photo) {
+        let look = &NIGHT;
+        let ctx = ui.ctx().clone();
+        let Some(v) = self.player.as_mut().filter(|p| p.key == photo.key()) else {
+            return;
+        };
+        let p = ui.painter().clone();
+        p.rect(
+            r,
+            13.0,
+            Color32::from_black_alpha(170),
+            Stroke::new(1.0, Color32::from_white_alpha(28)),
+            StrokeKind::Inside,
+        );
+        let mut b = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(r.shrink2(vec2(6.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        b.spacing_mut().item_spacing.x = 2.0;
+        let playing = v.player.playing();
+        let (sign, tip) = match playing {
+            true => (icon::PAUSE, "Pause (Space)"),
+            false => (icon::PLAY, "Play (Space)"),
+        };
+        if icon_button(&mut b, look, sign, tip, false).clicked() {
+            v.player.toggle();
+        }
+        let length = v.player.length().max(0.01);
+        let at = v.player.position().min(length);
+        let clock = |t: f64| format!("{}:{:02}", t as u64 / 60, t as u64 % 60);
+        let time = format!("{} / {}", clock(at), clock(length));
+        let (t, _) = b.allocate_exact_size(vec2(92.0, 34.0), Sense::hover());
+        let mid = Align2::CENTER_CENTER;
+        write(&p, t.center(), mid, &time, 12.5, MEDIUM, look.text);
+
+        let tools = if v.trim.is_some() { 190.0 } else { 74.0 };
+        let (t, resp) = b.allocate_exact_size(
+            vec2((b.available_width() - tools).max(60.0), 34.0),
+            Sense::click_and_drag(),
+        );
+        resp.widget_info(|| egui::WidgetInfo::slider(true, at, "Position"));
+        let track = Rect::from_center_size(t.center(), vec2(t.width() - 20.0, 4.0));
+        let x = |s: f64| track.left() + track.width() * (s / length) as f32;
+        p.rect_filled(track, 2.0, Color32::from_white_alpha(60));
+        if let Some((a, z)) = v.trim {
+            let keep = Rect::from_x_y_ranges(x(a)..=x(z), track.top() - 9.0..=track.bottom() + 9.0);
+            p.rect_filled(keep, 5.0, look.accent.gamma_multiply(0.28));
+            let s = Stroke::new(2.0, look.accent);
+            p.rect_stroke(keep, 5.0, s, StrokeKind::Middle);
+            for e in [keep.left(), keep.right()] {
+                let q = Rect::from_center_size(pos2(e, track.center().y), vec2(8.0, 26.0));
+                p.rect_filled(q, 4.0, look.accent);
+            }
+        } else {
+            p.rect_filled(track.with_max_x(x(at)), 2.0, look.accent);
+        }
+        p.circle_filled(pos2(x(at), track.center().y), 6.5, Color32::WHITE);
+        if let Some(m) = resp.interact_pointer_pos() {
+            let to = f64::from(((m.x - track.left()) / track.width()).clamp(0.0, 1.0)) * length;
+            if resp.drag_started() || resp.clicked() {
+                let near = |s: f64| (x(s) - m.x).abs() < 14.0;
+                v.grab = Some(match v.trim {
+                    Some((a, _)) if near(a) => 0,
+                    Some((_, z)) if near(z) => 1,
+                    _ => 2,
+                });
+            }
+            match (v.grab, &mut v.trim) {
+                (Some(0), Some(t)) => t.0 = to.min(t.1 - 0.2).max(0.0),
+                (Some(1), Some(t)) => t.1 = to.max(t.0 + 0.2).min(length),
+                _ => {}
+            }
+            // While dragging, only as many jumps as can be shown.
+            if v.jumped.elapsed() > Duration::from_millis(140) || resp.clicked() {
+                v.player.seek(to);
+                v.jumped = Instant::now();
+            }
+        }
+        if resp.drag_stopped() {
+            v.grab = None;
+        }
+        let (muted, sign) = match self.settings.muted {
+            true => (true, icon::MUTE),
+            false => (false, icon::SOUND),
+        };
+        let tip = if muted { "Sound on" } else { "Sound off" };
+        if icon_button(&mut b, look, sign, tip, false).clicked() {
+            v.player.mute(!muted);
+            self.settings.muted = !muted;
+            self.unsaved = Some(Instant::now());
+        }
+        let on = v.trim.is_some();
+        if icon_button(&mut b, look, icon::SCISSORS, "Shorten", on).clicked() {
+            v.trim = if on { None } else { Some((0.0, length)) };
+        }
+        let mut save = None;
+        if let Some(t) = v.trim {
+            b.add_space(6.0);
+            if button(&mut b, look, None, "Save part", Kind::Main).clicked() {
+                save = Some(t);
+                v.trim = None;
+                v.player.pause();
+            }
+        }
+        if playing {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some((a, z)) = save {
+            self.say("Saving the shorter video");
+            let path = photo.path.clone();
+            self.later(
+                &ctx,
+                move || movie::trim(&path, a, z, length),
+                |app, ctx, r| match r {
+                    Ok(to) => {
+                        app.arrived(ctx, None, &to);
+                        app.say(format!("Saved as {}", file_name(&to)));
+                    }
+                    Err(e) => app.say(format!("Could not shorten it: {e}")),
+                },
+            );
+        }
+    }
+
+    // ---- text in photos -------------------------------------------------
+
+    fn read(&mut self, ctx: &egui::Context, photo: &Photo) {
+        let key = photo.key();
+        if self.reading.take().is_some_and(|r| r.key == key) {
+            return;
+        }
+        self.reading = Some(Reading {
+            key,
+            words: None,
+            part: None,
+        });
+        let p = photo.clone();
+        self.later(
+            ctx,
+            move || {
+                let p = decode::load(&p.path, p.orientation, 2600, 2600)?;
+                system::read_text(&p)
+            },
+            move |app, _, r| {
+                if app.reading.as_ref().is_none_or(|r| r.key != key) {
+                    return;
+                }
+                match r {
+                    Ok(w) if w.is_empty() => {
+                        app.reading = None;
+                        app.say("No text was found in this photo.");
+                    }
+                    Ok(w) => {
+                        if let Some(r) = &mut app.reading {
+                            r.words = Some(w);
+                        }
+                    }
+                    Err(e) => {
+                        app.reading = None;
+                        app.say(format!("Could not read the text: {e}"));
+                    }
+                }
+            },
+        );
+    }
+
+    /// The selected words of the photo that is open.
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let r = self.reading.as_ref()?;
+        let (a, b) = r.part?;
+        let w = r.words.as_ref()?;
+        Some(system::text(w.get(a.min(b)..=a.max(b))?))
+    }
+
+    fn read_words(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        p: &egui::Painter,
+        key: u128,
+        pose: Pose,
+        turns: u8,
+    ) {
+        if self.reading.as_ref().is_some_and(|r| r.key != key) || turns != 0 {
+            self.reading = None;
+        }
+        let Some(r) = &mut self.reading else { return };
+        let on = pose.bounds();
+        let Some(words) = &r.words else {
+            // A light runs over the photo while it is read.
+            let t = ui.input(|i| i.time) as f32 * 0.8;
+            let x = on.left() + on.width() * (t.sin() * 0.5 + 0.5);
+            let q = Rect::from_x_y_ranges(x - 60.0..=x + 60.0, on.y_range()).intersect(on);
+            let c = NIGHT.accent.gamma_multiply(0.35);
+            let none = c.gamma_multiply(0.0);
+            fade(
+                p,
+                q.with_max_x(x.clamp(q.left(), q.right())),
+                none,
+                c,
+                false,
+            );
+            fade(
+                p,
+                q.with_min_x(x.clamp(q.left(), q.right())),
+                c,
+                none,
+                false,
+            );
+            ui.ctx().request_repaint();
+            return;
+        };
+        let place = |w: &system::Word| {
+            let min = on.min + vec2(w.x, w.y) * on.size();
+            Rect::from_min_size(min, vec2(w.w, w.h) * on.size()).expand(2.0)
+        };
+        p.rect_filled(on, 0.0, Color32::from_black_alpha(70));
+        let part = r.part.map(|(a, b)| (a.min(b), a.max(b)));
+        for (i, w) in words.iter().enumerate() {
+            let sel = part.is_some_and(|(a, b)| (a..=b).contains(&i));
+            let q = place(w);
+            let c = if sel {
+                NIGHT.accent.gamma_multiply(0.5)
+            } else {
+                Color32::from_white_alpha(46)
+            };
+            p.rect_filled(q, 3.0, c);
+            // One piece per line instead of single words.
+            if sel
+                && let Some(n) = words.get(i + 1).filter(|n| n.line == w.line)
+                && part.is_some_and(|(_, b)| i < b)
+            {
+                let n = place(n);
+                if n.left() > q.right() {
+                    let gap = Rect::from_min_max(q.right_top(), pos2(n.left(), q.bottom()));
+                    p.rect_filled(gap, 0.0, c);
+                }
+            }
+        }
+        let nearest = |m: egui::Pos2| {
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (place(w).distance_sq_to_pos(m), i))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        if let Some(m) = resp.hover_pos()
+            && words.iter().any(|w| place(w).contains(m))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if let Some(m) = resp.interact_pointer_pos() {
+            let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(m);
+            if resp.dragged()
+                && let (Some(a), Some(b)) = (nearest(start), nearest(m))
+            {
+                r.part = Some((a.1, b.1));
+            } else if resp.clicked() {
+                r.part = nearest(m).filter(|n| n.0 < 16.0).map(|n| (n.1, n.1));
+            }
+        }
+    }
+
+    /// What can be done with the text that was found.
+    fn read_bar(&mut self, ui: &mut Ui, at: egui::Pos2) -> Option<Rect> {
+        let look = &NIGHT;
+        let r = self.reading.as_ref()?;
+        let words = r.words.as_ref()?;
+        let some = r.part.is_some();
+        let s = match (some, words.len()) {
+            (true, _) => "Ctrl C copies the selection".to_owned(),
+            (_, n) => format!("{} words. Drag over them to select.", thousands(n)),
+        };
+        let g = line(ui.painter(), &s, 13.0, MEDIUM, look.text, 320.0);
+        let w = g.size().x + 210.0;
+        let q = Rect::from_center_size(at, vec2(w, 48.0));
+        float(ui.painter(), look, q, 14);
+        let at = pos2(q.left() + 16.0, q.center().y - g.size().y / 2.0);
+        ui.painter().galley(at, g, look.text);
+        let mut b = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(q.shrink2(vec2(7.0, 0.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        let close = icon_button(&mut b, look, icon::CLOSE, "Close (Esc)", false).clicked();
+        let label = if some {
+            "Copy selection"
+        } else {
+            "Copy everything"
+        };
+        if button(&mut b, look, None, label, Kind::Main).clicked() {
+            let t = self
+                .selected_text()
+                .or_else(|| Some(system::text(self.reading.as_ref()?.words.as_ref()?)));
+            if let Some(t) = t {
+                self.copy_words(&t);
+            }
+        }
+        if close {
+            self.reading = None;
+        }
+        Some(q)
     }
 
     /// Returns whether the mouse is on one of them.
@@ -487,10 +962,47 @@ impl App {
         let mut b = ui.new_child(place(r));
         act.close |= round_button(&mut b, look, icon::BACK, "Back (Esc)", 38.0).clicked();
 
-        const TOOLS: f32 = 34.0 * 5.0 + 12.0;
+        let video = photo.is_video();
+        let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let love = self.library.favorites.contains(&photo.path);
+        let reading = self.reading.is_some();
+        let roomy = area.width() > 820.0;
+        #[derive(Clone, Copy, PartialEq)]
+        enum T {
+            Edit,
+            Love,
+            Turn,
+            Read,
+            Info,
+            Show,
+            Full,
+            Bin,
+            More,
+        }
+        let (show, show_tip) = match v.slideshow {
+            Some(_) => (icon::PAUSE, "Stop slideshow (S)"),
+            None => (icon::PLAY, "Slideshow (S)"),
+        };
+        let screen = if full { icon::WINDOW } else { icon::FULLSCREEN };
+        let tools: Vec<(T, char, &str, bool)> = [
+            (T::Edit, icon::EDIT, "Edit (E)", false),
+            (T::Love, icon::HEART, "Favorite (D)", false),
+            (T::Turn, icon::ROTATE, "Turn (R)", false),
+            (T::Read, icon::SCAN, "Select text (T)", reading),
+            (T::Info, icon::INFO, "Details (I)", self.settings.info),
+            (T::Show, show, show_tip, v.slideshow.is_some()),
+            (T::Full, screen, "Full screen (F)", full),
+            (T::Bin, icon::TRASH, "Delete (Del)", false),
+            (T::More, icon::MORE, "More", false),
+        ]
+        .into_iter()
+        .filter(|t| !video || !matches!(t.0, T::Edit | T::Turn | T::Read))
+        .filter(|t| roomy || matches!(t.0, T::Edit | T::Love | T::Info | T::More))
+        .collect();
+        let w = 34.0 * tools.len() as f32 + 12.0;
         let r = Rect::from_min_size(
-            pos2(area.right() - 14.0 - TOOLS, area.top() + 13.0),
-            vec2(TOOLS, 38.0),
+            pos2(area.right() - 14.0 - w, area.top() + 13.0),
+            vec2(w, 38.0),
         );
         p.rect(
             r,
@@ -501,21 +1013,36 @@ impl App {
         );
         let mut b = ui.new_child(place(r.shrink2(vec2(6.0, 2.0))));
         b.spacing_mut().item_spacing.x = 0.0;
-        let info = self.settings.info;
-        act.info |= icon_button(&mut b, look, icon::INFO, "Details (I)", info).clicked();
-        if icon_button(&mut b, look, icon::ROTATE, "Turn (R)", false).clicked() {
-            act.turn = 1;
-        }
-        let (sign, tip) = match v.slideshow {
-            Some(_) => (icon::PAUSE, "Stop slideshow (S)"),
-            None => (icon::PLAY, "Slideshow (S)"),
-        };
-        act.slideshow |= icon_button(&mut b, look, sign, tip, v.slideshow.is_some()).clicked();
-        let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let sign = if full { icon::WINDOW } else { icon::FULLSCREEN };
-        act.fullscreen |= icon_button(&mut b, look, sign, "Full screen (F)", full).clicked();
-        if icon_button(&mut b, look, icon::TRASH, "Delete (Del)", false).clicked() {
-            self.delete = Some(photo.path.clone());
+        for (t, sign, tip, on) in tools {
+            let resp = icon_button(&mut b, look, sign, tip, on);
+            if t == T::Love && love {
+                let h = b
+                    .ctx()
+                    .animate_bool_with_time(resp.id.with("love"), true, 0.0);
+                heart(b.painter(), resp.rect.center(), 17.0 * h, look.accent);
+            }
+            if t == T::More {
+                egui::Popup::menu(&resp)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .gap(8.0)
+                    .show(|ui| {
+                        self.photo_menu(ui, look, std::slice::from_ref(&photo.path));
+                    });
+            }
+            if !resp.clicked() {
+                continue;
+            }
+            match t {
+                T::Edit => act.edit = true,
+                T::Love => act.love = true,
+                T::Turn => act.turn = 1,
+                T::Read => act.read = true,
+                T::Info => act.info = true,
+                T::Show => act.slideshow = true,
+                T::Full => act.fullscreen = true,
+                T::Bin => act.delete = true,
+                T::More => {}
+            }
         }
 
         let left = area.left() + 66.0;
@@ -606,6 +1133,17 @@ impl App {
             if let Some(to) = self.filmstrip(ui, strip, v) {
                 act.go = Some(to);
             }
+        }
+        if video && self.player.is_some() {
+            let w = (area.width() - 160.0).min(720.0);
+            let at = pos2(area.center().x, area.bottom() - 88.0 - 30.0);
+            let r = Rect::from_center_size(at, vec2(w, 46.0));
+            let _ = place(r);
+            self.video_bar(ui, r, photo);
+        }
+        let at = pos2(area.center().x, area.bottom() - 88.0 - 30.0);
+        if let Some(q) = self.read_bar(ui, at) {
+            let _ = place(q);
         }
         on
     }
@@ -718,7 +1256,26 @@ impl App {
             let (tx, rx) = channel();
             let (path, ctx) = (photo.path.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
-                let _ = tx.send(meta::details(&path));
+                let details = meta::details(&path);
+                let at = details.place.map(|(a, b)| (a as f32, b as f32));
+                let place = at
+                    .and_then(|(a, b)| places::name(a, b))
+                    .map(|p| match p.country {
+                        "" => p.city.to_owned(),
+                        c => format!("{}, {c}", p.city),
+                    });
+                let map = at
+                    .and_then(|(a, b)| places::map(a, b, 7.0, 544, 300))
+                    .map(|m| {
+                        let img = viewer::color_image(&m.pixels);
+                        let tex = ctx.load_texture("map", img, egui::TextureOptions::LINEAR);
+                        (tex, m.names)
+                    });
+                let _ = tx.send(Facts {
+                    details,
+                    place,
+                    map,
+                });
                 ctx.request_repaint();
             });
             self.details = Some((key, rx, None));
@@ -729,7 +1286,9 @@ impl App {
         if known.is_none() {
             *known = rx.try_recv().ok();
         }
-        let d = known.clone().unwrap_or_default();
+        let facts = known.clone().unwrap_or_default();
+        let d = &facts.details;
+        let bars = self.loader.ready.get(&key).map(|l| l.bars.clone());
 
         let full = Rect::from_min_size(r.min, vec2(INFO, r.height()));
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(full.shrink(22.0)));
@@ -740,78 +1299,137 @@ impl App {
             .rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(16, 16, 19, 225));
         ui.painter()
             .rect_filled(r.with_max_x(r.left() + 1.0), 0.0, look.line);
-        ui.spacing_mut().item_spacing.y = 3.0;
+        let inner = full.shrink2(vec2(22.0, 0.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("facts").max_rect(inner));
+        ui.set_clip_rect(r);
+        ui.multiply_opacity(alpha);
+        let mut folder_wanted = false;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
 
-        ui.add_space(2.0);
-        paragraph(&mut ui, "Details", 18.0, BOLD, look.text);
-        ui.add_space(14.0);
-        let mut item = |sign: char, title: &str, more: &[String]| {
-            ui.horizontal_top(|ui| {
-                let (s, _) = ui.allocate_exact_size(vec2(30.0, 38.0), Sense::hover());
-                let at = pos2(s.left() + 9.0, s.top() + 9.0);
-                draw_icon(ui.painter(), at, sign, 18.0, look.dim);
-                ui.vertical(|ui| {
-                    paragraph(ui, title, 13.5, MEDIUM, look.text);
-                    for m in more.iter().filter(|m| !m.is_empty()) {
-                        paragraph(ui, m, 12.5, REGULAR, look.dim);
+                ui.add_space(24.0);
+                paragraph(ui, "Details", 18.0, BOLD, look.text);
+                ui.add_space(14.0);
+                let item = |ui: &mut Ui, sign: char, title: &str, more: &[String]| {
+                    ui.horizontal_top(|ui| {
+                        let (s, _) = ui.allocate_exact_size(vec2(30.0, 38.0), Sense::hover());
+                        let at = pos2(s.left() + 9.0, s.top() + 9.0);
+                        draw_icon(ui.painter(), at, sign, 18.0, look.dim);
+                        ui.vertical(|ui| {
+                            paragraph(ui, title, 13.5, MEDIUM, look.text);
+                            for m in more.iter().filter(|m| !m.is_empty()) {
+                                paragraph(ui, m, 12.5, REGULAR, look.dim);
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                };
+                let date = photo.date(SortBy::Taken);
+                let how = if photo.taken.is_some() {
+                    ""
+                } else {
+                    "Date of the file. The photo has none."
+                };
+                item(
+                    ui,
+                    icon::CALENDAR,
+                    &meta::format_date(date, "%-d %B %Y"),
+                    &[meta::format_date(date, "%A, %H:%M"), how.into()],
+                );
+                let name = display(&photo.path.file_name().unwrap_or_default().to_string_lossy());
+                let mega = f64::from(photo.w) * f64::from(photo.h) / 1e6;
+                let bytes = photo.size as f64;
+                let size = if bytes < 1e6 {
+                    format!("{:.0} KB", bytes / 1e3)
+                } else {
+                    format!("{:.1} MB", bytes / 1e6)
+                };
+                let pixels = if photo.is_video() {
+                    format!("{} × {}   {size}", photo.w, photo.h)
+                } else {
+                    format!("{} × {}   {mega:.1} MP   {size}", photo.w, photo.h)
+                };
+                let sign = if photo.is_video() {
+                    icon::VIDEOS
+                } else {
+                    icon::FILE
+                };
+                item(ui, sign, &name, &[pixels]);
+                if let Some(b) = &bars {
+                    let (q, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+                    draw_bars(ui.painter(), q, b);
+                    ui.add_space(14.0);
+                }
+                if let Some(c) = &d.camera {
+                    item(ui, icon::CAMERA, c, &[d.lens.clone().unwrap_or_default()]);
+                }
+                if !d.exposure.is_empty() {
+                    item(ui, icon::APERTURE, &d.exposure.join("   "), &[]);
+                }
+                if let Some((lat, lon)) = d.place {
+                    let (ns, ew) = (
+                        if lat < 0.0 { "S" } else { "N" },
+                        if lon < 0.0 { "W" } else { "E" },
+                    );
+                    let numbers = format!("{:.5}° {ns}, {:.5}° {ew}", lat.abs(), lon.abs());
+                    let (title, more) = match &facts.place {
+                        Some(p) => (display(p), numbers),
+                        None => (numbers, String::new()),
+                    };
+                    item(ui, icon::PLACE, &title, &[more]);
+                    if let Some((tex, names)) = &facts.map {
+                        let w = ui.available_width();
+                        let (q, _) =
+                            ui.allocate_exact_size(vec2(w, w * 300.0 / 544.0), Sense::hover());
+                        draw_map(ui.painter(), q, tex, names);
+                        ui.add_space(14.0);
                     }
-                });
+                }
+                let folder = photo.path.parent().unwrap_or(Path::new(""));
+                let name = display(&folder.file_name().unwrap_or_default().to_string_lossy());
+                item(
+                    ui,
+                    icon::FOLDER,
+                    &name,
+                    &[display(&folder.to_string_lossy())],
+                );
+                let c = Some(icon::FOLDER_OPEN);
+                folder_wanted = button(ui, look, c, "Show in folder", Kind::Plain).clicked();
+                ui.add_space(22.0);
             });
-            ui.add_space(12.0);
-        };
-        let date = photo.date(SortBy::Taken);
-        let how = if photo.taken.is_some() {
-            ""
-        } else {
-            "Date of the file. The photo has none."
-        };
-        item(
-            icon::CALENDAR,
-            &meta::format_date(date, "%-d %B %Y"),
-            &[meta::format_date(date, "%A, %H:%M"), how.into()],
-        );
-        let name = display(&photo.path.file_name().unwrap_or_default().to_string_lossy());
-        let mega = f64::from(photo.w) * f64::from(photo.h) / 1e6;
-        let bytes = photo.size as f64;
-        let size = if bytes < 1e6 {
-            format!("{:.0} KB", bytes / 1e3)
-        } else {
-            format!("{:.1} MB", bytes / 1e6)
-        };
-        let pixels = if photo.is_video() {
-            format!("{} × {}   {size}", photo.w, photo.h)
-        } else {
-            format!("{} × {}   {mega:.1} MP   {size}", photo.w, photo.h)
-        };
-        let sign = if photo.is_video() {
-            icon::VIDEOS
-        } else {
-            icon::FILE
-        };
-        item(sign, &name, &[pixels]);
-        if let Some(c) = &d.camera {
-            item(icon::CAMERA, c, &[d.lens.clone().unwrap_or_default()]);
-        }
-        if !d.exposure.is_empty() {
-            item(icon::APERTURE, &d.exposure.join("   "), &[]);
-        }
-        if let Some((lat, lon)) = d.place {
-            item(
-                icon::PLACE,
-                &format!("{lat:.5}, {lon:.5}"),
-                &["This photo contains its location.".into()],
-            );
-        }
-        let folder = photo.path.parent().unwrap_or(Path::new(""));
-        let name = display(&folder.file_name().unwrap_or_default().to_string_lossy());
-        item(icon::FOLDER, &name, &[display(&folder.to_string_lossy())]);
-        let c = Some(icon::FOLDER_OPEN);
-        if button(&mut ui, look, c, "Open folder", Kind::Plain).clicked()
-            && let Err(e) = open::that_detached(folder)
-        {
-            self.say(format!("Could not open the folder: {e}"));
+        if folder_wanted {
+            let ctx = ui.ctx().clone();
+            self.show_in_folder(&ctx, &photo.path);
         }
     }
+}
+
+/// The part of the world where the photo was taken. It is drawn by the app itself.
+fn draw_map(p: &egui::Painter, r: Rect, tex: &TextureHandle, names: &[(f32, f32, &str)]) {
+    let look = &NIGHT;
+    p.add(RectShape::filled(r, 11.0, Color32::WHITE).with_texture(tex.id(), viewer::WHOLE));
+    let s = Stroke::new(1.0, look.line);
+    p.rect_stroke(r, 11.0, s, StrokeKind::Inside);
+    let c = r.center();
+    let p = p.with_clip_rect(p.clip_rect().intersect(r));
+    // The most important names first, as long as there is room.
+    let mut taken = vec![Rect::from_center_size(c, Vec2::splat(26.0))];
+    for (x, y, name) in names {
+        let at = r.min + vec2(*x, *y) * r.size();
+        let g = line(&p, name, 10.5, MEDIUM, look.text, 120.0);
+        let q = Rect::from_min_size(at + vec2(5.0, -g.size().y / 2.0), g.size());
+        if !r.shrink(4.0).contains_rect(q) || taken.iter().any(|t| t.intersects(q.expand(3.0))) {
+            continue;
+        }
+        taken.push(q);
+        p.circle_filled(at, 1.8, look.dim);
+        p.galley(q.min, g, look.text);
+    }
+    p.circle_filled(c, 11.0, look.accent.gamma_multiply(0.3));
+    p.circle(c, 5.5, look.accent, Stroke::new(2.0, Color32::WHITE));
 }
 
 /// What the buttons and keys asked for.
@@ -825,4 +1443,8 @@ struct Act {
     fullscreen: bool,
     turn: i32,
     zoom: f32,
+    read: bool,
+    edit: bool,
+    love: bool,
+    delete: bool,
 }

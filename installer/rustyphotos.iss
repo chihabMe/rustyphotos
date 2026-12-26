@@ -51,6 +51,20 @@ Root: HKA; Subkey: "Software\Classes\Applications\rustyphotos.exe\shell\open\com
 #emit Ext("bmp")
 #emit Ext("tif")
 #emit Ext("tiff")
+#emit Ext("svg")
+#emit Ext("dng")
+#emit Ext("cr2")
+#emit Ext("cr3")
+#emit Ext("nef")
+#emit Ext("arw")
+#emit Ext("orf")
+#emit Ext("rw2")
+#emit Ext("raf")
+#emit Ext("pef")
+#emit Ext("srw")
+#emit Ext("mp4")
+#emit Ext("mov")
+#emit Ext("m4v")
 
 [Run]
 Filename: "{app}\rustyphotos.exe"; Description: "Start RustyPhotos"; Flags: nowait postinstall skipifsilent

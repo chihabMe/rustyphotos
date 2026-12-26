@@ -1,5 +1,5 @@
 //! Settings, the photo index and where the thumbnail cache lives.
-//! Nothing is ever written into the user's photo folders.
+//! None of this is ever written into the user's photo folders.
 
 use std::fs;
 use std::io::{self, Write};
@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::library::Library;
 use crate::meta::{Photo, SortBy};
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +23,17 @@ pub struct Settings {
     pub sidebar: bool,
     /// Show camera details next to an opened photo.
     pub info: bool,
+    pub muted: bool,
+    pub pen: Pen,
+    /// The user has asked for people to be found.
+    pub people: bool,
+}
+
+/// How the user drew last time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pen {
+    pub color: [u8; 3],
+    pub size: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +58,12 @@ impl Default for Settings {
             theme: Theme::System,
             sidebar: true,
             info: false,
+            muted: false,
+            pen: Pen {
+                color: [255, 59, 48],
+                size: 0.3,
+            },
+            people: false,
         }
     }
 }
@@ -95,6 +113,30 @@ impl Store {
             &self.config.join("settings.json"),
             &serde_json::to_vec_pretty(s)?,
         )
+    }
+
+    /// Favourites, albums and names of people.
+    pub fn library(&self) -> Library {
+        fs::read(self.config.join("library.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_library(&self, l: &Library) -> io::Result<()> {
+        write_whole(
+            &self.config.join("library.json"),
+            &serde_json::to_vec_pretty(&l.writable())?,
+        )
+    }
+
+    pub fn faces(&self) -> PathBuf {
+        self.cache.join("faces.bin")
+    }
+
+    /// For things other programs need to read, such as the desktop background.
+    pub fn shared(&self) -> PathBuf {
+        self.cache.join("shared")
     }
 
     pub fn index(&self) -> Vec<Photo> {
