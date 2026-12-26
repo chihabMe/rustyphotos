@@ -1,0 +1,45 @@
+# Maintainer: chihabMe <https://github.com/chihabMe>
+pkgname=rustyphotos-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Fast, private photo gallery and editor. No cloud and no account'
+arch=('x86_64')
+url='https://github.com/chihabMe/rustyphotos'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland')
+optdepends=(
+  'ffmpeg: play and shorten videos'
+  'tesseract: select text in photos'
+  'tesseract-data-eng: select English text in photos'
+  'cups: print'
+  'xdg-desktop-portal: folder windows and the light or dark setting'
+  'libxcursor: run on X11'
+  'libxi: run on X11'
+  'libxkbcommon-x11: run on X11'
+)
+provides=('rustyphotos')
+conflicts=('rustyphotos')
+_raw="https://raw.githubusercontent.com/chihabMe/rustyphotos/v$pkgver"
+source=(
+  "rustyphotos-$pkgver.tar.gz::$url/releases/download/v$pkgver/rustyphotos-linux-x64.tar.gz"
+  "rustyphotos-$pkgver.svg::$_raw/assets/icon.svg"
+  "rustyphotos-$pkgver.png::$_raw/assets/icon.png"
+  "LICENSE-$pkgver::$_raw/LICENSE"
+  'rustyphotos.desktop'
+)
+sha256sums=(
+  'cab0023cb77fa1f17681bac516d2833bc717905ef861dec5a63c6017ca7d77d1'
+  '95e8294e39d4ac8f75971e43c9eaadeaae342483c9d7f5d512feea95587a4645'
+  'ad9f10dea23a2b517ce54e0d893aee107d6dee22c687d8313f43721209253f8d'
+  '00ca49f9367da187ca22569804b0d23d0465ee290bfd0c37d2dd98931bab6466'
+  '83b2380f802923cf625facfa8bdec1771c71ca4e4a5d890287269a73e618a7a3'
+)
+
+package() {
+  install -Dm755 rustyphotos "$pkgdir/usr/bin/rustyphotos"
+  install -Dm644 rustyphotos.desktop "$pkgdir/usr/share/applications/rustyphotos.desktop"
+  install -Dm644 "rustyphotos-$pkgver.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/rustyphotos.svg"
+  install -Dm644 "rustyphotos-$pkgver.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/rustyphotos.png"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  "$pkgdir/usr/bin/rustyphotos" --licenses > "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY"
+}

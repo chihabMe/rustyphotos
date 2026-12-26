@@ -1,0 +1,34 @@
+# Installs the published version the way winget users will.
+name: winget
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["packaging/winget/**", ".github/workflows/winget.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          function Check($what) { if ($LASTEXITCODE) { throw "$what failed: $LASTEXITCODE" } }
+          winget --version
+          winget validate --manifest packaging\winget --disable-interactivity
+          Check 'validate'
+          winget settings --enable LocalManifestFiles
+          winget install --manifest packaging\winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          Check 'install'
+          $app = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'RustyPhotos*'
+          $app | Format-List PSChildName, DisplayName, DisplayVersion, Publisher, InstallLocation
+          if ($app.PSChildName -ne '{6E1C5D0B-6B0B-4C0B-9B54-3C2C4B7F9A21}_is1') { throw 'other product code' }
+          (Get-Item (Join-Path $app.InstallLocation 'rustyphotos.exe')).VersionInfo | Format-List ProductName, ProductVersion, FileVersion
+          winget uninstall --manifest packaging\winget --silent --disable-interactivity
+          Check 'uninstall'
+          Start-Sleep 3
+          if (Test-Path (Join-Path $app.InstallLocation 'rustyphotos.exe')) { throw 'not removed' }

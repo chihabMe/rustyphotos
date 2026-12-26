@@ -7,6 +7,7 @@
 AppId={{6E1C5D0B-6B0B-4C0B-9B54-3C2C4B7F9A21}
 AppName=RustyPhotos
 AppVersion={#Version}
+VersionInfoVersion={#Version}
 AppPublisher=RustyPhotos contributors
 AppPublisherURL=https://github.com/chihabMe/rustyphotos
 DefaultDirName={autopf}\RustyPhotos

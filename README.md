@@ -95,6 +95,15 @@ rustyphotos --data FOLDER   keep settings and previews in FOLDER (portable)
 - Enlarging is slow without a fast processor: about a minute for a photo of 0.7 megapixels on the laptop above
 - Anything that needs a server: cloud storage, web image search, pictures made from a description
 
+## Privacy and signing
+
+This program will not transfer any information to other networked systems unless specifically requested by the
+user or the person installing or operating it.
+
+The downloads are built from this repository by [GitHub Actions](.github/workflows/build.yml), and
+[@chihabMe](https://github.com/chihabMe) approves each release. They are not signed yet. `SHA256SUMS.txt` on
+the releases page lets you check a download.
+
 ## License
 
 MIT. Not affiliated with Microsoft.
