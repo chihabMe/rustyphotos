@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
 
 PackageIdentifier: chihabMe.RustyPhotos
 PackageVersion: 0.3.0
@@ -13,4 +13,4 @@ Installers:
   InstallerUrl: https://github.com/chihabMe/rustyphotos/releases/download/v0.3.0/rustyphotos-setup.exe
   InstallerSha256: 0C53DDBEB1D2F74AF7F31BE4B6025C8A2198463820B3EDB6D6B1FD2F0A16E8FB
 ManifestType: installer
-ManifestVersion: 1.28.0
+ManifestVersion: 1.10.0
