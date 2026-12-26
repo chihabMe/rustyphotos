@@ -2,9 +2,11 @@
 
 use crate::meta::{self, Photo, SortBy};
 
-pub const GAP: f32 = 4.0;
-pub const HEADER: f32 = 52.0;
+pub const GAP: f32 = 5.0;
+pub const HEADER: f32 = 54.0;
 const AFTER_MONTH: f32 = 14.0;
+/// A row is enlarged up to this much to fill the page. Fewer photos keep their normal size.
+const LARGEST: f32 = 1.5;
 
 #[derive(Clone, Debug)]
 pub struct Section {
@@ -73,21 +75,37 @@ pub fn arrange(photos: &[Photo], order: Vec<u32>, by: SortBy, width: f32, target
             count: end - i,
         });
         y += HEADER;
+        // Spread the month evenly over as many rows as it needs, so that no row is left
+        // half empty. Few photos in a wide window simply stay on the left.
+        let shape = |i: usize| aspect(&photos[l.order[i] as usize]);
+        let total: f32 = (i..end).map(shape).sum();
+        let per_row = (width / target).max(0.1);
+        // Rather a bit larger than a bit smaller, which matters most for one or two rows.
+        let need = total / per_row;
+        let low = need.floor().max(1.0);
+        let many = need > (low * 1.3).min((low * (low + 1.0)).sqrt());
+        let count = if many { low + 1.0 } else { low };
+        let mut done = 0.0;
+        let mut row = 1.0;
         while i < end {
             let start = i;
-            let mut sum = 0.0;
-            let mut full = false;
-            while i < end && !full {
-                sum += aspect(&photos[l.order[i] as usize]);
+            let goal = total * (row / count).min(1.0);
+            loop {
+                done += shape(i);
                 i += 1;
-                full = sum * target + GAP * (i - start - 1) as f32 >= width;
+                // Stop where the row ends closest to its share.
+                if i == end || done + shape(i) / 2.0 > goal {
+                    break;
+                }
             }
+            row += 1.0;
+            let sum: f32 = (start..i).map(shape).sum();
             let gaps = GAP * (i - start - 1) as f32;
-            // A full row is stretched to both edges. The last one keeps its natural size.
-            let h = if full {
-                ((width - gaps) / sum).max(24.0)
-            } else {
+            let full = (width - gaps) / sum;
+            let h = if full > target * LARGEST {
                 target
+            } else {
+                full.max(24.0)
             };
             l.rows.push(Row {
                 y,
@@ -208,6 +226,18 @@ mod tests {
             assert_eq!(seen, 2000);
             assert_eq!(l.sections.iter().map(|s| s.count).sum::<usize>(), 2000);
             assert!(l.rows.windows(2).all(|w| w[1].y >= w[0].y + w[0].h));
+        }
+    }
+
+    #[test]
+    fn full_months_have_no_holes() {
+        let p = many(600);
+        let order = sort(&p, |_| true, SortBy::Taken);
+        let l = arrange(&p, order, SortBy::Taken, 1000.0, 180.0);
+        for r in &l.rows {
+            let (_, x, w) = l.cells(&p, r).last().unwrap();
+            assert!(x + w > 999.0, "row ends at {}", x + w);
+            assert!((125.0..=270.0).contains(&r.h), "row is {} high", r.h);
         }
     }
 

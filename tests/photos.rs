@@ -75,3 +75,33 @@ fn reads_a_real_video() {
     assert_eq!((p.w, p.h), (640, 360));
     assert!(p.taken.is_some());
 }
+
+/// The camera part of these tags has no end mark, as written by a popular Python library.
+#[test]
+fn reads_details_with_small_mistakes() {
+    let hex = "4578696600004d4d002a000000080003010f00020000000500000032011000020000000a0000 \
+        003787690004000000010000004100000000534f4e5900494c43452d37434d32000006829a00 \
+        05000000010000008b829d000500000001000000938827000300000001032000009003000200 \
+        0000140000009b920a000500000001000000afa43400020000000d000000b700000001000003 \
+        e80000001c0000000a323032363a31323a32322031363a33323a303000000000230000000146 \
+        452033356d6d2046312e3800";
+    let hex: String = hex.split_whitespace().collect();
+    let body: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let big = jpeg(160, 120, [30, 30, 200]);
+    let size = (body.len() as u16 + 2).to_be_bytes();
+    let file = [&big[..2], &[0xff, 0xe1], &size, &body, &big[2..]].concat();
+    let path = temp("details.jpg", &file);
+    let taken = meta::read(&path, 1, 0).taken.unwrap();
+    assert_eq!(
+        meta::format_date(taken, "%Y-%m-%d %H:%M"),
+        "2026-12-22 16:32"
+    );
+    let d = meta::details(&path);
+    assert_eq!(d.camera.as_deref(), Some("SONY ILCE-7CM2"));
+    assert_eq!(d.lens.as_deref(), Some("FE 35mm F1.8"));
+    assert_eq!(d.exposure, ["f/2.8", "1/1000 s", "ISO 800", "35 mm"]);
+    assert_eq!(d.place, None);
+    std::fs::remove_file(path).unwrap();
+}

@@ -3,6 +3,7 @@
 mod app;
 #[cfg_attr(not(feature = "probe"), path = "probe_off.rs")]
 mod probe;
+mod theme;
 mod viewer;
 
 use std::path::PathBuf;
@@ -32,6 +33,18 @@ fn main() -> eframe::Result {
                 println!("rustyphotos {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            Some("--licenses") => {
+                println!("{}", include_str!("../LICENSE"));
+                println!(
+                    "Inter font\n\n{}",
+                    include_str!("../assets/Inter-LICENSE.txt")
+                );
+                println!(
+                    "Lucide icons\n\n{}",
+                    include_str!("../assets/icons-LICENSE.txt")
+                );
+                return Ok(());
+            }
             Some("--data") => {
                 if let Some(d) = args.next() {
                     store = Store::at(&PathBuf::from(d));
@@ -48,7 +61,7 @@ fn main() -> eframe::Result {
                 .with_app_id("rustyphotos")
                 .with_title("RustyPhotos")
                 .with_icon(icon.unwrap_or_default())
-                .with_inner_size([1180.0, 760.0])
+                .with_inner_size([1240.0, 800.0])
                 .with_min_inner_size([560.0, 380.0]),
             renderer,
             ..Default::default()

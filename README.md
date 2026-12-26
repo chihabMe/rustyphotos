@@ -4,18 +4,25 @@
 
 All your photos on this computer, by date. No cloud, no account, no OneDrive.
 
-![The gallery: photos grouped by month, folders on the left, years on the right](assets/screenshot.jpg)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/gallery-light.jpg">
+  <img src="assets/gallery-dark.jpg" alt="The gallery: photos grouped by month, folders on the left">
+</picture>
+
+![One photo, with a filmstrip below and a soft glow of its colours around it](assets/photo.jpg)
 
 > Early version for Windows 10 and 11 and Linux. Please [report](https://github.com/chihabMe/rustyphotos/issues) what breaks on your computer.
 
 ## What it does
 
 - Shows every photo and video in your folders on one page, grouped by month
-- Year bar on the right: drag it to jump through the years
+- Years on the right edge: drag there to jump through time
+- Light and dark, like your system or as you choose
+- Camera, lens, exposure and size of every photo, one key away
 - Opens iPhone photos (HEIC) without buying or installing anything
 - Imports new photos from a memory card or phone folder, sorted by month. It skips what you already have and never deletes anything from the card
 - Zoom, rotate the view, slideshow
-- Sorts by date taken or date modified
+- Sorts by date taken or date changed
 - Moves photos to the Recycle Bin / Trash, and only after asking
 - Skips damaged files instead of crashing
 
@@ -31,7 +38,8 @@ play in your usual video player.
 | Arrows or `h` `j` `k` `l` | Move |
 | `Enter` or `Space` | Open photo |
 | `gg` / `G` | Newest / oldest |
-| `+` / `-` | Bigger / smaller photos |
+| `+` / `-` or `Ctrl` + wheel | Larger / smaller photos |
+| `B` | Show or hide the folders |
 | `S` | Slideshow |
 | `Delete` | Move to the Recycle Bin / Trash |
 | `F5` / `F11` | Look for new photos / full screen |
@@ -41,6 +49,7 @@ play in your usual video player.
 | Left / right or `h` `l` | Previous / next |
 | `+` `-` `0` `1` | Zoom in, out, fit, actual size |
 | `R` / `Shift+R` | Rotate the view |
+| `I` | Details |
 | `F` | Full screen |
 | `Enter` | Play a video |
 | `Esc` or `Q` | Back |
@@ -78,3 +87,7 @@ rustyphotos --data FOLDER   keep settings and previews in FOLDER (portable)
 ## License
 
 MIT. Not affiliated with Microsoft.
+
+The program contains the [Inter](https://rsms.me/inter/) font (SIL Open Font License) and icons from
+[Lucide](https://lucide.dev) (ISC). `rustyphotos --licenses` prints the full texts. The photos in the
+pictures above are from [Unsplash](https://unsplash.com).

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::{Photo, SortBy};
 
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +18,18 @@ pub struct Settings {
     pub sort: SortBy,
     pub row_height: f32,
     pub slideshow_seconds: f32,
+    pub theme: Theme,
+    pub sidebar: bool,
+    /// Show camera details next to an opened photo.
+    pub info: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 impl Default for Settings {
@@ -31,6 +43,9 @@ impl Default for Settings {
             sort: SortBy::Taken,
             row_height: 180.0,
             slideshow_seconds: 4.0,
+            theme: Theme::System,
+            sidebar: true,
+            info: false,
         }
     }
 }

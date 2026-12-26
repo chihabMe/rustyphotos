@@ -149,6 +149,105 @@ pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
     p
 }
 
+/// What the camera wrote down. Read only when someone asks for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    /// Such as "f/1.8", "1/250 s", "ISO 100" and "35 mm".
+    pub exposure: Vec<String>,
+    /// Latitude and longitude, if the photo gives them away.
+    pub place: Option<(f64, f64)>,
+}
+
+pub fn details(path: &Path) -> Details {
+    if crate::video::is_video(path) {
+        return Details::default();
+    }
+    jpeg_header(path)
+        .or_else(|| heic_header(path))
+        .or_else(|| other_header(path))
+        .and_then(|h| h.tags)
+        .map(|x| describe(&x))
+        .unwrap_or_default()
+}
+
+fn describe(x: &exif::Exif) -> Details {
+    use exif::{Tag, Value};
+    let field = |t| x.get_field(t, exif::In::PRIMARY).map(|f| &f.value);
+    let text = |t| match field(t)? {
+        Value::Ascii(v) => {
+            let s = String::from_utf8_lossy(v.first()?);
+            let s = s.trim_matches(['\0', ' ']).to_owned();
+            (!s.is_empty()).then_some(s)
+        }
+        _ => None,
+    };
+    let number = |t| match field(t)? {
+        Value::Rational(v) => Some(v.first()?.to_f64()).filter(|n| n.is_finite() && *n > 0.0),
+        v => v.get_uint(0).map(f64::from).filter(|n| *n > 0.0),
+    };
+    let (make, model) = (text(Tag::Make), text(Tag::Model));
+    // "Canon" and "Canon EOS R6" should not become "Canon Canon EOS R6".
+    let camera = match (make, model) {
+        (Some(a), Some(b)) => {
+            let first = a.split(' ').next().unwrap_or_default().to_lowercase();
+            Some(match b.to_lowercase().starts_with(&first) {
+                true => b,
+                false => format!("{a} {b}"),
+            })
+        }
+        (a, b) => b.or(a),
+    };
+    let mut exposure = Vec::new();
+    // 1.8 as "1.8" and 8.0 as "8".
+    let short = |n: f64| ((n * 10.0).round() / 10.0).to_string();
+    exposure.extend(number(Tag::FNumber).map(|n| format!("f/{}", short(n))));
+    exposure.extend(number(Tag::ExposureTime).map(|t| match t {
+        t if t < 0.4 => format!("1/{} s", (1.0 / t).round()),
+        t => format!("{} s", short(t)),
+    }));
+    exposure.extend(number(Tag::PhotographicSensitivity).map(|n| format!("ISO {n}")));
+    exposure.extend(number(Tag::FocalLength).map(|n| format!("{} mm", short(n))));
+    let angle = |t, side, minus: &str| {
+        let Value::Rational(v) = field(t)? else {
+            return None;
+        };
+        let [d, m, s] = v.get(..3)? else { return None };
+        let a = d.to_f64() + m.to_f64() / 60.0 + s.to_f64() / 3600.0;
+        a.is_finite().then(|| {
+            if text(side).as_deref() == Some(minus) {
+                -a
+            } else {
+                a
+            }
+        })
+    };
+    let place = angle(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S")
+        .zip(angle(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W"))
+        .filter(|p| *p != (0.0, 0.0));
+    Details {
+        camera,
+        lens: text(Tag::LensModel),
+        exposure,
+        place,
+    }
+}
+
+/// Some programs write small mistakes into the tags. What can be read is still used.
+fn forgiving(r: Result<exif::Exif, exif::Error>) -> Option<exif::Exif> {
+    match r {
+        Err(exif::Error::PartialResult(p)) => Some(p.into_inner().0),
+        r => r.ok(),
+    }
+}
+
+fn reader() -> exif::Reader {
+    let mut r = exif::Reader::new();
+    r.continue_on_error(true);
+    r
+}
+
 struct Header {
     w: u32,
     h: u32,
@@ -163,7 +262,7 @@ fn jpeg_header(path: &Path) -> Option<Header> {
     let i = d.info()?;
     let tags = d
         .exif_data()
-        .and_then(|x| exif::Reader::new().read_raw(x.to_vec()).ok());
+        .and_then(|x| forgiving(reader().read_raw(x.to_vec())));
     Some(Header {
         w: i.width.into(),
         h: i.height.into(),
@@ -187,7 +286,7 @@ fn heic_header(path: &Path) -> Option<Header> {
     let tags = heic_decoder::read_metadata(&file)
         .ok()
         .and_then(|m| m.exif)
-        .and_then(|x| exif::Reader::new().read_raw(x).ok());
+        .and_then(|x| forgiving(reader().read_raw(x)));
     Some(Header {
         w: i.width as u32,
         h: i.height as u32,
@@ -202,11 +301,9 @@ fn other_header(path: &Path) -> Option<Header> {
         .ok()?
         .into_dimensions()
         .ok()?;
-    let tags = File::open(path).ok().and_then(|f| {
-        exif::Reader::new()
-            .read_from_container(&mut BufReader::new(f))
-            .ok()
-    });
+    let tags = File::open(path)
+        .ok()
+        .and_then(|f| forgiving(reader().read_from_container(&mut BufReader::new(f))));
     Some(Header {
         w,
         h,

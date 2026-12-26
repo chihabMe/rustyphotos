@@ -2,10 +2,15 @@
 wait 5000
 state start
 shot shots/1-gallery.png
-click 40 25
+click 28 27
 wait 1500
 state opened
 shot shots/2-photo.png
+key I
+wait 900
+shot shots/7-details.png
+key I
+wait 500
 wheel 3
 wait 500
 state zoomed
@@ -13,8 +18,8 @@ drag 50 50 65 60
 wait 300
 state dragged
 key Escape
-wait 400
-drag 98 5 98 60
+wait 700
+drag 99.5 14 99.5 60
 wait 1200
 state year-bar
 shot shots/3-year-bar.png

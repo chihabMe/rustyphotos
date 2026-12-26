@@ -1,4 +1,8 @@
-//! The window: folders on the left, photos by month, and a year bar on the right.
+//! The window: what it knows and what it does. How it looks is in the files next to it.
+
+mod gallery;
+mod sidebar;
+mod view;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -8,26 +12,21 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, FontId, Key, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
-    Ui, epaint::RectShape, pos2, vec2,
+    self, Align2, Color32, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+    epaint::RectShape, pos2, vec2,
 };
 
 use rustyphotos::import::{self, Report};
 use rustyphotos::layout::{self, GAP, HEADER, Layout};
-use rustyphotos::meta::{self, Photo, SortBy};
+use rustyphotos::meta::{self, Details, Photo, SortBy};
 use rustyphotos::scan::{self, Event};
-use rustyphotos::store::{Settings, Store};
+use rustyphotos::store::{Settings, Store, Theme};
 use rustyphotos::thumbs::{Done, Job, Thumbs};
 
 use crate::probe::Probe;
-use crate::viewer::{self, HIDE_CONTROLS, Loader, Request, Viewer};
+use crate::theme::*;
+use crate::viewer::{self, HERO, HIDE_CONTROLS, Loader, Pose, Request, SLOW_STEP, STEP, Viewer};
 
-const BG: Color32 = Color32::from_rgb(20, 19, 18);
-const PANEL: Color32 = Color32::from_rgb(28, 26, 24);
-const EMPTY: Color32 = Color32::from_rgb(38, 36, 33);
-const TEXT: Color32 = Color32::from_rgb(236, 231, 225);
-const DIM: Color32 = Color32::from_rgb(158, 150, 140);
-const RUST: Color32 = Color32::from_rgb(232, 116, 66);
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -44,6 +43,8 @@ const MONTHS: [&str; 12] = [
 ];
 /// Thumbnails kept in graphics memory.
 const TEXTURE_BYTES: usize = 160 << 20;
+/// Height of a row of photos.
+const SIZES: std::ops::RangeInclusive<f32> = 90.0..=360.0;
 
 struct Thumb {
     tex: TextureHandle,
@@ -51,6 +52,8 @@ struct Thumb {
     used: u64,
     /// Tiny preview from inside the photo, to be replaced by a good one.
     rough: bool,
+    /// When it appeared, for a soft start.
+    born: Instant,
 }
 
 struct Import {
@@ -113,6 +116,34 @@ pub struct App {
     import: Option<Import>,
     toast: Option<(String, Instant)>,
     probe: Probe,
+
+    look: Look,
+    /// Colours egui was told about last.
+    styled: Option<Look>,
+    logo: TextureHandle,
+    /// Size of the window, and the part of it that shows the gallery.
+    window: Vec2,
+    area: Rect,
+    videos: bool,
+    video_count: usize,
+    /// Folders the user opened or closed in the sidebar.
+    folded: HashMap<PathBuf, bool>,
+    /// The sidebar of a small window is out.
+    drawer: bool,
+    most_left: usize,
+    /// Settings are written once things have calmed down.
+    unsaved: Option<Instant>,
+    title: (String, String),
+    old_title: Option<(String, String)>,
+    title_at: Instant,
+    /// Where the page is gliding to.
+    glide: Option<f32>,
+    scrolled: Instant,
+    on_years: bool,
+    /// Bring this photo into view as soon as the page has its size.
+    reveal: Option<usize>,
+    leaving: Option<view::Leaving>,
+    details: Option<(u128, Receiver<Details>, Option<Details>)>,
 }
 
 impl App {
@@ -122,7 +153,22 @@ impl App {
         target: Option<PathBuf>,
         probe: Probe,
     ) -> App {
-        style(&cc.egui_ctx);
+        install_fonts(&cc.egui_ctx);
+        follow_system(&cc.egui_ctx);
+        let look = Look::DARK;
+        look.apply(&cc.egui_ctx);
+        let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
+            .expect("the icon is part of the program")
+            .thumbnail(96, 96)
+            .to_rgba8();
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width() as usize, icon.height() as usize],
+                &icon,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut settings = store.settings();
         let mut open = None;
         let temporary = target.is_some();
@@ -180,6 +226,26 @@ impl App {
             import: None,
             toast: None,
             probe,
+            look,
+            styled: None,
+            logo,
+            window: Vec2::ZERO,
+            area: Rect::ZERO,
+            videos: false,
+            video_count: 0,
+            folded: HashMap::new(),
+            drawer: false,
+            most_left: 0,
+            unsaved: None,
+            title: Default::default(),
+            old_title: None,
+            title_at: Instant::now() - Duration::from_secs(1),
+            glide: None,
+            scrolled: Instant::now() - Duration::from_secs(9),
+            on_years: false,
+            reveal: None,
+            leaving: None,
+            details: None,
         };
         app.first_scan = app.photos.is_empty();
         app.rescan();
@@ -287,9 +353,15 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        // Positions have changed, so nothing can return to its old place.
+        self.leaving = None;
         let width = self.layout.width.max(200.0);
         let filter = self.filter.clone();
-        let keep = |p: &Photo| filter.as_ref().is_none_or(|f| p.path.starts_with(f));
+        let videos = self.videos;
+        let keep = |p: &Photo| {
+            (!videos || p.is_video()) && filter.as_ref().is_none_or(|f| p.path.starts_with(f))
+        };
+        self.video_count = self.photos.iter().filter(|p| p.is_video()).count();
         let by = self.settings.sort;
         let order = layout::sort(&self.photos, keep, by);
         self.layout = layout::arrange(&self.photos, order, by, width, self.settings.row_height);
@@ -331,11 +403,22 @@ impl App {
     }
 
     fn change_settings(&mut self) {
+        self.unsaved = Some(Instant::now());
+    }
+
+    fn save_settings(&mut self) {
+        self.unsaved = None;
         if !self.temporary
             && let Err(e) = self.store.save_settings(&self.settings)
         {
             self.say(format!("Could not save settings: {e}"));
         }
+    }
+
+    fn set_size(&mut self, size: f32) {
+        self.settings.row_height = size.clamp(*SIZES.start(), *SIZES.end());
+        self.reflow(self.layout.width);
+        self.change_settings();
     }
 
     fn say(&mut self, s: impl Into<String>) {
@@ -351,7 +434,10 @@ impl App {
 
     fn open(&mut self, pos: usize) {
         self.selected = Some(pos);
-        self.viewer = Some(Viewer::new(pos));
+        self.leaving = None;
+        let mut v = Viewer::new(pos);
+        v.from = self.cell_pose(pos);
+        self.viewer = Some(v);
         self.probe.open_from = Instant::now();
     }
 
@@ -376,6 +462,7 @@ impl App {
                         viewer::color_image(&p),
                         egui::TextureOptions::LINEAR,
                     );
+                    let born = self.textures.get(&key).map_or(Instant::now(), |t| t.born);
                     if let Some(old) = self.textures.insert(
                         key,
                         Thumb {
@@ -383,6 +470,7 @@ impl App {
                             bytes,
                             used: self.frame,
                             rough,
+                            born,
                         },
                     ) {
                         self.texture_bytes -= old.bytes;
@@ -420,145 +508,7 @@ impl App {
         }
     }
 
-    // ---- left side ------------------------------------------------------
-
-    fn sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(14.0);
-        ui.label(RichText::new("RustyPhotos").size(20.0).color(TEXT).strong());
-        ui.add_space(14.0);
-
-        let mut choose = None;
-        let mut remove = None;
-        if side_row(
-            ui,
-            "All photos",
-            self.photos.len(),
-            0,
-            self.filter.is_none(),
-            false,
-        )
-        .0
-        {
-            choose = Some(None);
-        }
-        ui.add_space(10.0);
-        ui.label(RichText::new("Folders").size(12.0).color(DIM));
-        ui.add_space(2.0);
-        let many = self.folders.len() > 40;
-        let bottom = 150.0;
-        egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - bottom).max(60.0))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for f in &self.folders {
-                    let near = self.filter.as_ref().is_some_and(|x| {
-                        x.starts_with(&f.path) || f.path.parent().is_some_and(|p| x.starts_with(p))
-                    });
-                    if many && f.depth > 1 && !near {
-                        continue;
-                    }
-                    let on = self.filter.as_deref() == Some(&f.path);
-                    let (click, x) = side_row(ui, &f.name, f.count, f.depth, on, f.root);
-                    if click {
-                        choose = Some(Some(f.path.clone()));
-                    }
-                    if x {
-                        remove = Some(f.path.clone());
-                    }
-                }
-            });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("Add folder").clicked() {
-                self.pick_folder(ui.ctx(), false);
-            }
-            let hint = "Copy new photos from a phone or memory card";
-            if ui.button("Import").on_hover_text(hint).clicked() && self.import.is_none() {
-                self.pick_folder(ui.ctx(), true);
-            }
-        });
-
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new(self.status()).size(12.0).color(DIM));
-            ui.add_space(6.0);
-            let mut size = self.settings.row_height;
-            ui.spacing_mut().slider_width = 120.0;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Size").size(12.0).color(DIM));
-                if ui
-                    .add(egui::Slider::new(&mut size, 90.0..=320.0).show_value(false))
-                    .changed()
-                {
-                    self.set_size(size);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Date").size(12.0).color(DIM));
-                let mut by = self.settings.sort;
-                ui.selectable_value(&mut by, SortBy::Taken, "taken");
-                ui.selectable_value(&mut by, SortBy::Modified, "modified");
-                if by != self.settings.sort {
-                    self.keep_place(|a| a.settings.sort = by);
-                    self.change_settings();
-                }
-            });
-        });
-
-        if let Some(f) = choose {
-            self.filter = f;
-            self.selected = None;
-            self.jump = Some(0.0);
-            self.rebuild();
-        }
-        if let Some(r) = remove {
-            // Only forgets the folder. The photos stay where they are.
-            self.settings.folders.retain(|f| *f != r);
-            if self.filter.as_ref().is_some_and(|f| f.starts_with(&r)) {
-                self.filter = None;
-            }
-            let roots = self.settings.folders.clone();
-            self.keep_place(|a| {
-                a.photos
-                    .retain(|p| roots.iter().any(|f| p.path.starts_with(f)));
-            });
-            self.change_settings();
-            self.say("Folder removed from RustyPhotos. Your files were not touched.");
-            self.rescan();
-        }
-    }
-
-    fn set_size(&mut self, size: f32) {
-        self.settings.row_height = size.clamp(90.0, 320.0);
-        self.reflow(self.layout.width);
-        self.change_settings();
-    }
-
-    fn status(&self) -> String {
-        if let Some(i) = &self.import {
-            let (done, all) = (&i.progress.0, &i.progress.1);
-            return match all.load(Ordering::Relaxed) {
-                0 => "Looking for new photos".into(),
-                n => format!(
-                    "Copying {} of {}",
-                    thousands(done.load(Ordering::Relaxed) + 1),
-                    thousands(n)
-                ),
-            };
-        }
-        if self.events.is_some() && self.first_scan {
-            return format!("Finding photos: {}", thousands(self.photos.len()));
-        }
-        let left = self.thumbs.idle_left();
-        if left > 0 {
-            return format!("Preparing previews: {} left", thousands(left));
-        }
-        match self.unreadable {
-            0 => String::new(),
-            1 => "1 file could not be opened".into(),
-            n => format!("{} files could not be opened", thousands(n)),
-        }
-    }
+    // ---- folders and importing -------------------------------------------
 
     fn pick_folder(&mut self, ctx: &egui::Context, import: bool) {
         let (tx, rx) = channel();
@@ -614,38 +564,28 @@ impl App {
             return;
         };
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("import"))
-            .frame(dialog())
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.label(
-                    RichText::new("Copy new photos and videos?")
-                        .size(17.0)
-                        .color(TEXT),
-                );
-                ui.add_space(6.0);
-                for (what, path) in [("From", &from), ("To", &into)] {
-                    let line = format!("{what}: {}", display(&path.to_string_lossy()));
-                    ui.add(egui::Label::new(RichText::new(line).color(TEXT)).truncate());
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "They are sorted into folders by month. Photos you already have are \
-                     skipped, and nothing is deleted from the card.",
-                    )
-                    .color(DIM),
-                );
-                ui.add_space(12.0);
+        let look = self.look;
+        dialog(ctx, &look, "import", icon::IMPORT, look.accent, |ui| {
+            paragraph(ui, "Copy new photos and videos?", 18.0, BOLD, look.text);
+            ui.add_space(8.0);
+            for (what, path) in [("From", &from), ("To", &into)] {
                 ui.horizontal(|ui| {
-                    if ui.button("Copy").clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
+                    let (r, _) = ui.allocate_exact_size(vec2(38.0, 18.0), Sense::hover());
+                    let at = r.left_center();
+                    let left = Align2::LEFT_CENTER;
+                    write(ui.painter(), at, left, what, 13.5, REGULAR, look.faint);
+                    let path = display(&path.to_string_lossy());
+                    let w = ui.available_width();
+                    let g = line(ui.painter(), &path, 13.5, MEDIUM, look.text, w);
+                    ui.label(g);
                 });
-            });
+            }
+            ui.add_space(8.0);
+            let text = "They are sorted into folders by month. Photos you already have are \
+                        skipped, and nothing is deleted from the card.";
+            paragraph(ui, text, 13.5, REGULAR, look.dim);
+            answer = buttons(ui, &look, "Copy", Kind::Main);
+        });
         if pressed(ctx, &[Key::Escape]).is_some() {
             answer = Some(false);
         } else if pressed(ctx, &[Key::Enter]).is_some() {
@@ -708,610 +648,6 @@ impl App {
         }
     }
 
-    // ---- photos ---------------------------------------------------------
-
-    fn gallery(&mut self, ui: &mut Ui) {
-        const BAR: f32 = 58.0;
-        let area = ui.available_rect_before_wrap();
-        let width = (area.width() - BAR).max(200.0);
-        if self.stale || self.layout.order.is_empty() {
-            self.layout.width = width;
-            self.rebuild();
-        } else if (width - self.layout.width).abs() > 0.5 {
-            self.reflow(width);
-        }
-        if self.photos.is_empty() {
-            self.welcome(ui);
-            return;
-        }
-        self.page = area.height();
-
-        let mut sa = egui::ScrollArea::vertical()
-            .id_salt("gallery")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false]);
-        if let Some(j) = self.jump.take() {
-            let max = (self.layout.height - area.height()).max(0.0);
-            sa = sa.vertical_scroll_offset(j.clamp(0.0, max));
-        }
-        let grid = Rect::from_min_size(area.min, vec2(width, area.height()));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid));
-        let mut clicked = None;
-        let out = sa.show_viewport(&mut child, |ui, view| {
-            ui.set_width(width);
-            ui.set_height(self.layout.height);
-            let origin = ui.min_rect().min;
-            let resp = ui.interact(ui.clip_rect(), ui.scope_id().with("photos"), Sense::click());
-            let mouse = resp.hover_pos();
-            clicked = self.draw(ui, origin, view, mouse, resp.clicked());
-        });
-        self.offset = out.state.clamped_offset().y;
-        if let Some(p) = clicked {
-            self.open(p);
-        }
-        let bar = Rect::from_min_max(pos2(grid.right(), area.top()), area.max);
-        self.year_bar(ui, bar);
-    }
-
-    fn draw(
-        &mut self,
-        ui: &Ui,
-        origin: egui::Pos2,
-        view: Rect,
-        mouse: Option<egui::Pos2>,
-        click: bool,
-    ) -> Option<usize> {
-        let paint = ui.painter();
-        for s in &self.layout.sections {
-            if s.y + HEADER < view.top() || s.y > view.bottom() {
-                continue;
-            }
-            let at = origin + vec2(2.0, s.y + HEADER - 12.0);
-            let r = paint.text(
-                at,
-                Align2::LEFT_BOTTOM,
-                format!("{} {}", MONTHS[s.month as usize - 1], s.year),
-                FontId::proportional(19.0),
-                TEXT,
-            );
-            paint.text(
-                r.right_bottom() + vec2(10.0, -2.0),
-                Align2::LEFT_BOTTOM,
-                thousands(s.count),
-                FontId::proportional(13.0),
-                DIM,
-            );
-        }
-
-        let mut hit = None;
-        let mut missing = Vec::new();
-        let (mut waiting, mut blank) = (0, 0_usize);
-        let queued: HashSet<u128> = self
-            .inbox
-            .iter()
-            .filter(|d| !d.rough)
-            .map(|d| d.key)
-            .collect();
-        // Prepare photos before they appear, mostly in the direction of travel.
-        let moved = view.top() - self.last_top;
-        self.last_top = view.top();
-        if moved != 0.0 {
-            self.down = moved > 0.0;
-        }
-        let (behind, ahead) = (view.height() * 0.5, view.height() * 2.0);
-        let near = if self.down {
-            Rect::from_x_y_ranges(view.x_range(), view.top() - behind..=view.bottom() + ahead)
-        } else {
-            Rect::from_x_y_ranges(view.x_range(), view.top() - ahead..=view.bottom() + behind)
-        };
-        for row in self.layout.rows_in(near.top(), near.bottom()) {
-            let shown = row.y + row.h >= view.top() && row.y <= view.bottom();
-            for (pos, x, w) in self.layout.cells(&self.photos, row) {
-                let photo = &self.photos[self.layout.photo(pos)];
-                let key = photo.key();
-                let good = match self.textures.get_mut(&key) {
-                    Some(t) => {
-                        t.used = self.frame;
-                        !t.rough
-                    }
-                    None => {
-                        blank += usize::from(shown && !self.failed.contains(&key));
-                        false
-                    }
-                };
-                match good {
-                    true => {}
-                    false if self.failed.contains(&key) => {}
-                    false => {
-                        waiting += usize::from(shown);
-                        if !queued.contains(&key) {
-                            let away = (view.top() - row.y - row.h).max(row.y - view.bottom());
-                            missing.push((away.max(0.0), Job::from(photo)));
-                        }
-                    }
-                }
-                if !shown {
-                    continue;
-                }
-                let r = Rect::from_min_size(origin + vec2(x, row.y), vec2(w, row.h));
-                match self.textures.get(&key) {
-                    Some(t) => {
-                        let uv = cover(t.tex.resolution_vec2(), r.size());
-                        paint.add(
-                            RectShape::filled(r, 3.0, Color32::WHITE).with_texture(t.tex.id(), uv),
-                        );
-                    }
-                    None => {
-                        paint.rect_filled(r, 3.0, EMPTY);
-                        if self.failed.contains(&key) {
-                            let name = photo.path.file_name().unwrap_or_default();
-                            let name = display(&name.to_string_lossy());
-                            let g = one_line(ui, &name, 12.0, DIM, r.width() - 12.0);
-                            paint.galley(r.left_top() + vec2(8.0, 8.0), g, DIM);
-                            if !photo.is_video() {
-                                paint.text(
-                                    r.center(),
-                                    Align2::CENTER_CENTER,
-                                    "cannot open",
-                                    FontId::proportional(12.0),
-                                    DIM,
-                                );
-                            }
-                        }
-                    }
-                }
-                if photo.is_video() {
-                    play_sign(paint, r.left_bottom() + vec2(20.0, -20.0), 12.0);
-                }
-                if mouse.is_some_and(|m| r.contains(m)) {
-                    let line = Stroke::new(2.0, Color32::from_white_alpha(110));
-                    paint.rect_stroke(r, 3.0, line, StrokeKind::Inside);
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if click {
-                        hit = Some(pos);
-                    }
-                }
-                if self.selected == Some(pos) {
-                    paint.rect_stroke(r, 3.0, Stroke::new(3.0, RUST), StrokeKind::Inside);
-                }
-            }
-        }
-        missing.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.asked = missing.iter().map(|m| m.1.key).chain(queued).collect();
-        self.thumbs.want(missing.into_iter().map(|m| m.1).collect());
-        (self.probe.waiting, self.probe.blank_now) = (waiting, blank);
-        if waiting > 0 {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        hit
-    }
-
-    /// Years on the right edge. Click or drag to travel through time.
-    fn year_bar(&mut self, ui: &Ui, bar: Rect) {
-        let r = ui.interact(bar, ui.scope_id().with("years"), Sense::click_and_drag());
-        let track = bar.shrink2(vec2(0.0, 18.0));
-        let total = self.layout.height.max(1.0);
-        let room = (total - self.page).max(1.0);
-        let paint = ui.painter_at(bar.expand2(vec2(180.0, 0.0)));
-        let at = track.top() + (self.offset / room).clamp(0.0, 1.0) * track.height();
-        let (mut last, mut last_dot) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let mut year = None;
-        for s in &self.layout.sections {
-            let y = track.top() + (s.y / total) * track.height();
-            if y - last_dot >= 5.0 {
-                paint.circle_filled(
-                    pos2(bar.right() - 7.0, y),
-                    1.0,
-                    Color32::from_white_alpha(45),
-                );
-                last_dot = y;
-            }
-            if year != Some(s.year) && y - last >= 18.0 {
-                // The marker is drawn here instead.
-                if (y - at).abs() > 9.0 {
-                    paint.text(
-                        pos2(bar.right() - 16.0, y),
-                        Align2::RIGHT_CENTER,
-                        s.year.to_string(),
-                        FontId::proportional(12.0),
-                        DIM,
-                    );
-                }
-                last = y;
-                year = Some(s.year);
-            }
-        }
-        let line = Rect::from_min_max(
-            pos2(bar.right() - 44.0, at - 1.5),
-            pos2(bar.right(), at + 1.5),
-        );
-        if room > 1.0 {
-            paint.rect_filled(line, 1.5, RUST);
-        }
-        if let Some(m) = r.interact_pointer_pos()
-            && (r.dragged() || r.clicked() || r.is_pointer_button_down_on())
-        {
-            let t = ((m.y - track.top()) / track.height()).clamp(0.0, 1.0);
-            self.jump = Some(t * room);
-            ui.ctx().request_repaint();
-        }
-        if r.hovered() || r.dragged() {
-            let i = self
-                .layout
-                .sections
-                .partition_point(|s| s.y <= self.offset + 1.0);
-            if let Some(s) = self.layout.sections.get(i.saturating_sub(1)) {
-                let g = paint.layout_no_wrap(
-                    format!("{} {}", MONTHS[s.month as usize - 1], s.year),
-                    FontId::proportional(14.0),
-                    TEXT,
-                );
-                let size = g.size() + vec2(20.0, 12.0);
-                let min = pos2(line.left() - size.x - 8.0, at - size.y / 2.0);
-                paint.rect_filled(
-                    Rect::from_min_size(min, size),
-                    6.0,
-                    Color32::from_rgb(52, 48, 44),
-                );
-                paint.galley(min + vec2(10.0, 6.0), g, TEXT);
-            }
-        }
-    }
-
-    fn welcome(&mut self, ui: &mut Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.36);
-            if self.events.is_some() {
-                ui.label(RichText::new("Looking for photos").size(22.0).color(TEXT));
-                return;
-            }
-            ui.label(RichText::new("No photos here yet").size(22.0).color(TEXT));
-            ui.add_space(6.0);
-            ui.label(RichText::new("Add a folder. Your photos stay on this computer.").color(DIM));
-            ui.add_space(14.0);
-            if ui.button(RichText::new("Add folder").size(16.0)).clicked() {
-                self.pick_folder(ui.ctx(), false);
-            }
-        });
-    }
-
-    fn select(&mut self, pos: usize) {
-        self.selected = Some(pos);
-        let Some(r) = self.layout.rows.get(self.layout.row_of(pos)) else {
-            return;
-        };
-        let (top, bottom) = (r.y - HEADER, r.y + r.h + GAP * 2.0);
-        if top < self.offset {
-            self.jump = Some(top);
-        } else if bottom > self.offset + self.page {
-            self.jump = Some(bottom - self.page);
-        }
-    }
-
-    fn gallery_keys(&mut self, ctx: &egui::Context) {
-        let n = self.layout.order.len();
-        if n == 0 {
-            return;
-        }
-        let hit = |keys: &[Key]| pressed(ctx, keys).is_some();
-        let shift = |key: Key| pressed(ctx, &[key]).is_some_and(|m| m.shift);
-        // The first key press selects what is on screen instead of jumping to the top.
-        let start = || {
-            self.layout
-                .rows_in(self.offset + HEADER, self.offset + self.page)
-                .first()
-                .map(|r| r.start)
-        };
-        let cur = self.selected.filter(|p| *p < n);
-        let from = cur.or_else(start).unwrap_or(0);
-        let step = |to: usize| if cur.is_none() { from } else { to };
-        let mut go = None;
-        if hit(&[Key::L, Key::ArrowRight]) {
-            go = Some(step((from + 1).min(n - 1)));
-        } else if hit(&[Key::H, Key::ArrowLeft]) {
-            go = Some(step(from.saturating_sub(1)));
-        } else if hit(&[Key::J, Key::ArrowDown]) {
-            go = Some(step(self.layout.vertical(&self.photos, from, true)));
-        } else if hit(&[Key::K, Key::ArrowUp]) {
-            go = Some(step(self.layout.vertical(&self.photos, from, false)));
-        } else if hit(&[Key::Home]) {
-            go = Some(0);
-        } else if hit(&[Key::End]) || shift(Key::G) {
-            go = Some(n - 1);
-        } else if hit(&[Key::G]) {
-            if self
-                .last_g
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
-            {
-                go = Some(0);
-                self.last_g = None;
-            } else {
-                self.last_g = Some(Instant::now());
-            }
-        }
-        if let Some(p) = go {
-            self.select(p);
-        }
-        if hit(&[Key::PageDown]) {
-            self.jump = Some(self.offset + self.page * 0.9);
-        } else if hit(&[Key::PageUp]) {
-            self.jump = Some(self.offset - self.page * 0.9);
-        }
-        if hit(&[Key::Plus, Key::Equals]) {
-            self.set_size(self.settings.row_height * 1.15);
-        } else if hit(&[Key::Minus]) {
-            self.set_size(self.settings.row_height / 1.15);
-        }
-        if hit(&[Key::Enter, Key::Space])
-            && let Some(p) = cur
-        {
-            self.open(p);
-        } else if hit(&[Key::S]) {
-            self.open(from);
-            self.toggle_slideshow(ctx);
-        } else if hit(&[Key::Delete]) {
-            self.delete = cur.and_then(|p| self.photo_at(p)).map(|p| p.path.clone());
-        } else if hit(&[Key::Escape]) {
-            self.selected = None;
-        }
-    }
-
-    // ---- one photo ------------------------------------------------------
-
-    fn toggle_slideshow(&mut self, ctx: &egui::Context) {
-        let wait = Duration::from_secs_f32(self.settings.slideshow_seconds.clamp(1.0, 600.0));
-        let Some(v) = &mut self.viewer else { return };
-        let on = v.slideshow.is_none();
-        v.slideshow = on.then(|| Instant::now() + wait);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
-    }
-
-    fn close_viewer(&mut self, ctx: &egui::Context) {
-        if let Some(v) = self.viewer.take() {
-            self.select(v.pos);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.loader.clear();
-        }
-    }
-
-    fn view(&mut self, ui: &mut Ui) {
-        let Some(mut v) = self.viewer.take() else {
-            return;
-        };
-        let ctx = ui.ctx().clone();
-        let area = ui.max_rect();
-        ui.painter().rect_filled(area, 0.0, Color32::BLACK);
-        let n = self.layout.order.len();
-        let Some(photo) = self.photo_at(v.pos).cloned() else {
-            return;
-        };
-        let key = photo.key();
-        let size = vec2(photo.w as f32, photo.h as f32);
-        let ppp = ctx.pixels_per_point();
-
-        // What to load: this photo, then its neighbours.
-        let side = ctx.input(|i| i.max_texture_side).min(16384) as u32;
-        let screen = area.size() * ppp;
-        let fit_max = (
-            (screen.x.max(screen.y).ceil() as u32).max(1600).min(side),
-            (screen.x.max(screen.y).ceil() as u32).max(1600).min(side),
-        );
-        let request = |p: &Photo, full: bool| Request {
-            key: p.key(),
-            path: p.path.clone(),
-            orientation: p.orientation,
-            max: if full { (side, side) } else { fit_max },
-            full,
-        };
-        let mut list = vec![request(&photo, false)];
-        if v.zoom > 1.05 {
-            list.push(request(&photo, true));
-        }
-        for q in [v.pos + 1, v.pos.wrapping_sub(1), v.pos + 2] {
-            if let Some(p) = self.photo_at(q) {
-                list.push(request(p, false));
-            }
-        }
-        self.loader.want(&ctx, list);
-
-        // Mouse.
-        let resp = ui.interact(area, ui.scope_id().with("viewer"), Sense::click_and_drag());
-        let natural = 1.0 / (viewer::fit(area, turned(size, v.turns)) * ppp);
-        let max_zoom = (natural * 8.0).max(8.0);
-        let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-        if let Some(m) = resp.hover_pos() {
-            let f = pinch * (scroll * 0.004).exp();
-            if (f - 1.0).abs() > 0.0001 {
-                v.zoom_at(area, m, f, max_zoom);
-            }
-            if resp.double_clicked() && !photo.is_video() {
-                if v.zoom > 1.01 {
-                    v.reset();
-                } else {
-                    v.zoom_at(area, m, natural.max(2.0), max_zoom);
-                }
-            }
-        }
-        if resp.dragged() {
-            v.pan += resp.drag_delta();
-        }
-        v.limit_pan(area, size);
-        if ctx.input(|i| i.pointer.delta().length() > 1.0) {
-            v.last_move = Instant::now();
-        }
-
-        // The photo, or its thumbnail while the large version loads.
-        let r = v.rect(area, size);
-        let paint = ui.painter_at(area);
-        if let Some(l) = self.loader.ready.get(&key) {
-            viewer::paint(&paint, &l.tex, r, v.turns);
-            self.probe.opened(v.pos);
-        } else if let Some(t) = self.textures.get_mut(&key) {
-            t.used = self.frame;
-            viewer::paint(&paint, &t.tex, r, v.turns);
-        }
-        if photo.is_video() {
-            play_sign(&paint, area.center(), 44.0);
-        } else if let Some(e) = self.loader.errors.get(&key) {
-            paint.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                format!("Cannot open this photo: {e}"),
-                FontId::proportional(16.0),
-                TEXT,
-            );
-        }
-
-        // Controls, hidden when the mouse rests.
-        let mut go: Option<usize> = None;
-        let mut close = false;
-        let mut slideshow = false;
-        let mut play = photo.is_video() && resp.clicked();
-        let visible = v.last_move.elapsed() < HIDE_CONTROLS;
-        if visible {
-            let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - 52.0), area.max);
-            paint.rect_filled(bar, 0.0, Color32::from_black_alpha(190));
-            let inner = bar.shrink2(vec2(16.0, 10.0));
-            let mut b = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            close = b.button("Back").clicked();
-            if b.button("Previous").clicked() {
-                go = v.pos.checked_sub(1);
-            }
-            if b.button("Next").clicked() {
-                go = Some(v.pos + 1);
-            }
-            if b.button("Rotate view").clicked() {
-                v.turns = (v.turns + 1) % 4;
-                v.reset();
-            }
-            let label = if v.slideshow.is_some() {
-                "Stop"
-            } else {
-                "Slideshow"
-            };
-            slideshow = b.button(label).clicked();
-            if b.button("Delete").clicked() {
-                self.delete = Some(photo.path.clone());
-            }
-            b.add_space(10.0);
-            let name = display(&photo.path.file_name().unwrap_or_default().to_string_lossy());
-            let when = meta::format_date(photo.date(self.settings.sort), "%-d %B %Y, %H:%M");
-            b.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "{name}   {when}   {} x {}   {} of {}",
-                        photo.w,
-                        photo.h,
-                        thousands(v.pos + 1),
-                        thousands(n)
-                    ))
-                    .color(TEXT)
-                    .size(13.0),
-                )
-                .truncate(),
-            );
-            ctx.request_repaint_after(HIDE_CONTROLS);
-        } else {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
-
-        // Keys. None of them work while the delete question is open.
-        if self.delete.is_none() {
-            let hit = |keys: &[Key]| pressed(&ctx, keys).is_some();
-            if hit(&[
-                Key::ArrowRight,
-                Key::L,
-                Key::J,
-                Key::ArrowDown,
-                Key::PageDown,
-                Key::Space,
-            ]) {
-                go = Some(v.pos + 1);
-            } else if hit(&[Key::ArrowLeft, Key::H, Key::K, Key::ArrowUp, Key::PageUp]) {
-                go = v.pos.checked_sub(1);
-            } else if hit(&[Key::Home]) {
-                go = Some(0);
-            } else if hit(&[Key::End]) {
-                go = Some(n - 1);
-            }
-            let c = area.center();
-            if hit(&[Key::Plus, Key::Equals]) {
-                v.zoom_at(area, c, 1.25, max_zoom);
-            } else if hit(&[Key::Minus]) {
-                v.zoom_at(area, c, 0.8, max_zoom);
-            } else if hit(&[Key::Num0]) {
-                v.reset();
-            } else if hit(&[Key::Num1]) {
-                let f = natural / v.zoom;
-                v.zoom_at(area, c, f, max_zoom);
-            }
-            if let Some(m) = pressed(&ctx, &[Key::R]) {
-                v.turns = (v.turns + if m.shift { 3 } else { 1 }) % 4;
-                v.reset();
-            }
-            slideshow |= hit(&[Key::S]);
-            close |= hit(&[Key::Escape, Key::Q]);
-            if hit(&[Key::Enter]) {
-                play |= photo.is_video();
-                close |= !photo.is_video();
-            }
-            if hit(&[Key::Delete]) {
-                self.delete = Some(photo.path.clone());
-            }
-        }
-
-        // Slideshow: wait until the photo is really visible before counting down.
-        let wait = Duration::from_secs_f32(self.settings.slideshow_seconds.clamp(1.0, 600.0));
-        if let Some(t) = v.slideshow {
-            let now = Instant::now();
-            if self.delete.is_some() || go.is_some() {
-                v.slideshow = Some(now + wait);
-            } else if now >= t {
-                // Videos are skipped, because nothing would move.
-                let next = (1..=n)
-                    .map(|i| (v.pos + i) % n)
-                    .find(|p| self.photo_at(*p).is_some_and(|p| !p.is_video()))
-                    .unwrap_or(v.pos);
-                let ready = self.photo_at(next).is_some_and(|p| {
-                    let k = p.key();
-                    self.loader.ready.contains_key(&k) || self.loader.errors.contains_key(&k)
-                });
-                if ready || next == 0 {
-                    go = Some(next);
-                    v.slideshow = Some(now + wait);
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
-            } else {
-                ctx.request_repaint_after(t - now);
-            }
-        }
-
-        if let Some(p) = go
-            && p < n
-            && p != v.pos
-        {
-            v.show(p);
-            self.probe.open_from = Instant::now();
-            self.selected = Some(p);
-            ctx.request_repaint();
-        }
-        self.viewer = Some(v);
-        if play && let Err(e) = open::that_detached(&photo.path) {
-            self.say(format!("Could not start the video player: {e}"));
-        }
-        if slideshow {
-            self.toggle_slideshow(&ctx);
-        }
-        if close {
-            self.close_viewer(&ctx);
-        }
-    }
-
     // ---- deleting -------------------------------------------------------
 
     fn ask_delete(&mut self, ctx: &egui::Context) {
@@ -1324,28 +660,32 @@ impl App {
             "Trash"
         };
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("delete"))
-            .frame(dialog())
-            .show(ctx, |ui| {
-                ui.set_width(330.0);
-                ui.label(
-                    RichText::new(format!("Move this photo to the {bin}?"))
-                        .size(17.0)
-                        .color(TEXT),
-                );
-                ui.add_space(4.0);
-                let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
-                ui.add(egui::Label::new(RichText::new(name).color(DIM)).truncate());
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.button(format!("Move to {bin}")).clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
+        let look = if self.viewer.is_some() {
+            Look::DARK
+        } else {
+            self.look
+        };
+        let photo = self.photos.iter().find(|p| p.path == path);
+        let what = match photo {
+            Some(p) if p.is_video() => "video",
+            _ => "photo",
+        };
+        dialog(ctx, &look, "delete", icon::TRASH, look.danger, |ui| {
+            let title = format!("Move this {what} to the {bin}?");
+            paragraph(ui, &title, 18.0, BOLD, look.text);
+            ui.add_space(4.0);
+            let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
+            let g = line(
+                ui.painter(),
+                &name,
+                13.5,
+                REGULAR,
+                look.dim,
+                ui.available_width(),
+            );
+            ui.label(g);
+            answer = buttons(ui, &look, &format!("Move to {bin}"), Kind::Danger);
+        });
         // Read after the frame that opened the question, so one key press cannot do both.
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             answer = Some(false);
@@ -1378,6 +718,7 @@ impl App {
             && n > 0
         {
             v.show(v.pos.min(n - 1));
+            v.before = None;
             self.viewer = Some(v);
         }
         self.say(if cfg!(windows) {
@@ -1389,28 +730,106 @@ impl App {
 
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some((s, t)) = &self.toast else { return };
-        if t.elapsed() > Duration::from_secs(4) {
+        let t = t.elapsed().as_secs_f32();
+        if t > 4.0 {
             self.toast = None;
             return;
         }
+        // Comes up quickly, leaves quietly.
+        let (come, go) = (ease(t / 0.3), ((4.0 - t) / 0.3).min(1.0));
+        let look = Look {
+            shadow: Color32::from_black_alpha(90),
+            ..Look::DARK
+        };
+        let bottom = if self.viewer.is_some() { 96.0 } else { 26.0 };
         egui::Area::new(egui::Id::unique("toast"))
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -70.0))
+            .order(egui::Order::Foreground)
+            .anchor(
+                Align2::CENTER_BOTTOM,
+                vec2(0.0, -bottom + 18.0 * (1.0 - come)),
+            )
             .interactable(false)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(52, 48, 44))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(s).color(TEXT)).extend())
-                    });
+                ui.multiply_opacity(come * go);
+                let g = line(
+                    ui.painter(),
+                    s,
+                    13.5,
+                    MEDIUM,
+                    look.text,
+                    self.window.x - 90.0,
+                );
+                let (r, _) = ui.allocate_exact_size(g.size() + vec2(36.0, 22.0), Sense::hover());
+                float(ui.painter(), &look, r, 12);
+                let at = r.min + vec2(18.0, 11.0);
+                ui.painter().galley(at, g, look.text);
             });
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if !(0.3..=3.6).contains(&t) {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+impl App {
+    fn pick_look(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        ctx.set_theme(match self.settings.theme {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+        let light = ctx.theme() == egui::Theme::Light;
+        // No visible change of colours while the window opens.
+        let time = if self.frame < 20 { 0.0 } else { 0.3 };
+        let t = ctx.animate_bool_with_time(egui::Id::unique("theme"), light, time);
+        let look = Look::mix(t);
+        let shown = if self.viewer.is_some() {
+            Look::DARK
+        } else {
+            look
+        };
+        if self.styled != Some(shown) {
+            shown.apply(ctx);
+            self.styled = Some(shown);
+            #[cfg(windows)]
+            title_bar(frame, shown);
+        }
+        self.look = look;
+        #[cfg(not(windows))]
+        let _ = frame;
+    }
+}
+
+/// Windows 11 can paint the title bar in any colour. Windows 10 only knows light and dark,
+/// and older versions ignore all of this.
+#[cfg(windows)]
+fn title_bar(frame: &eframe::Frame, look: Look) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{Foundation::HWND, Graphics::Dwm::*};
+    let Ok(h) = frame.window_handle() else { return };
+    let RawWindowHandle::Win32(h) = h.as_raw() else {
+        return;
+    };
+    let window = HWND(h.hwnd.get() as *mut _);
+    let bgr = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), 0]);
+    let dark = u32::from(look.bg.r() < 128);
+    for (what, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
+        (DWMWA_CAPTION_COLOR, bgr(look.side)),
+        (DWMWA_TEXT_COLOR, bgr(look.dim)),
+        (DWMWA_BORDER_COLOR, bgr(look.line)),
+    ] {
+        // SAFETY: the window belongs to this thread and `value` is the four bytes promised.
+        let _ = unsafe { DwmSetWindowAttribute(window, what, (&raw const value).cast(), 4) };
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        if self.unsaved.is_some() {
+            self.save_settings();
+        }
         self.stop.store(true, Ordering::Relaxed);
         // Wait for the photo being copied, so that no half file stays behind.
         if let Some(i) = self.import.take() {
@@ -1434,7 +853,7 @@ impl eframe::App for App {
                 v.map_or(0.0, |v| v.zoom),
                 v.map_or(0.0, |v| v.pan.x),
                 v.map_or(0.0, |v| v.pan.y),
-                v.map_or(0, |v| v.turns),
+                v.map_or(0, |v| v.turns()),
                 v.is_some_and(|v| v.slideshow.is_some()),
                 self.delete.is_some() || self.ask_import.is_some(),
                 self.filter.as_ref().and_then(|f| f.file_name()),
@@ -1447,7 +866,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let began = Instant::now();
         let ctx = ui.ctx().clone();
         self.frame += 1;
@@ -1467,32 +886,60 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
         }
 
-        if self.viewer.is_some() {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(Color32::BLACK))
-                .show(ui, |ui| self.view(ui));
-        } else {
-            egui::Panel::left("side")
-                .exact_size(212.0)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(14, 0)),
-                )
-                .show(ui, |ui| self.sidebar(ui));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
-                    left: 16,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                }))
-                .show(ui, |ui| self.gallery(ui));
-            if !asking && self.viewer.is_none() {
+        let full = ui.max_rect();
+        self.window = full.size();
+        self.pick_look(&ctx, frame);
+        if self
+            .unsaved
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(600))
+        {
+            self.save_settings();
+        } else if self.unsaved.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(650));
+        }
+
+        let live = self.viewer.is_none();
+        if live || self.opening() {
+            let side = ctx.animate_bool_with_time_and_easing(
+                egui::Id::unique("sidebar"),
+                self.sidebar_shown(),
+                0.22,
+                ease,
+            );
+            // Photos move aside once instead of being arranged again in every frame.
+            let mut rest = full;
+            if self.sidebar_shown() && !self.narrow() {
+                rest.min.x += sidebar::WIDTH;
+            }
+            let mut part = |r: Rect, id: &str| {
+                let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(id));
+                c.set_clip_rect(r.intersect(full));
+                c
+            };
+            self.gallery(&mut part(rest, "photos"), live);
+            if side > 0.0 {
+                if self.narrow() {
+                    let dark = part(full, "shade");
+                    let c = Color32::from_black_alpha((90.0 * side) as u8);
+                    dark.painter().rect_filled(full, 0.0, c);
+                    let r = dark.interact(full, dark.scope_id().with("out"), Sense::click());
+                    self.drawer &= !r.clicked();
+                }
+                let at = Rect::from_min_size(
+                    full.min - vec2(sidebar::WIDTH * (1.0 - side), 0.0),
+                    vec2(sidebar::WIDTH, full.height()),
+                );
+                self.sidebar(&mut part(at, "side"));
+            }
+            if !asking && live && self.viewer.is_none() {
                 self.gallery_keys(&ctx);
             }
+        }
+        if !live {
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("view"));
+            self.view(&mut c);
+        } else {
+            self.leave(ui, full);
         }
         if asking {
             self.ask_delete(&ctx);
@@ -1576,34 +1023,55 @@ fn display(name: &str) -> String {
     words.concat()
 }
 
-fn dialog() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .corner_radius(10.0)
-        .inner_margin(20.0)
+/// A question in the middle of the window, with an icon above it.
+fn dialog(
+    ctx: &egui::Context,
+    look: &Look,
+    id: &str,
+    sign: char,
+    color: Color32,
+    add: impl FnOnce(&mut Ui),
+) {
+    let id = egui::Id::unique(id);
+    let t = ctx.animate_bool_with_time(id.with("in"), true, 0.14);
+    egui::Modal::new(id)
+        .backdrop_color(Color32::from_black_alpha((120.0 * t) as u8))
+        .frame(
+            egui::Frame::new()
+                .fill(look.raised)
+                .stroke(Stroke::new(1.0, look.line))
+                .shadow(look.shade(60))
+                .corner_radius(18.0)
+                .inner_margin(24.0),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(372.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            ui.painter()
+                .rect_filled(r, 13.0, color.gamma_multiply(0.16));
+            draw_icon(ui.painter(), r.center(), sign, 21.0, color);
+            ui.add_space(8.0);
+            add(ui);
+        });
 }
 
-fn turned(s: egui::Vec2, turns: u8) -> egui::Vec2 {
-    if turns % 2 == 1 { vec2(s.y, s.x) } else { s }
-}
-
-/// Text cut off with dots when it does not fit.
-fn one_line(ui: &Ui, s: &str, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
-    let font = FontId::proportional(size);
-    let mut job = egui::text::LayoutJob::simple_singleline(s.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    ui.painter().layout_job(job)
-}
-
-fn play_sign(paint: &egui::Painter, at: egui::Pos2, r: f32) {
-    paint.circle_filled(at, r, Color32::from_black_alpha(150));
-    let p = |x: f32, y: f32| at + vec2(x, y) * r;
-    let shape = vec![p(-0.3, -0.5), p(0.55, 0.0), p(-0.3, 0.5)];
-    paint.add(egui::Shape::convex_polygon(
-        shape,
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+/// Yes on the right, where the hand already is, and no next to it.
+fn buttons(ui: &mut Ui, look: &Look, yes: &str, kind: Kind) -> Option<bool> {
+    let mut answer = None;
+    ui.add_space(18.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 36.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if button(ui, look, None, yes, kind).clicked() {
+                answer = Some(true);
+            }
+            if button(ui, look, None, "Cancel", Kind::Plain).clicked() {
+                answer = Some(false);
+            }
+        },
+    );
+    answer
 }
 
 /// 12345 as "12,345".
@@ -1658,68 +1126,28 @@ fn folder_list(roots: &[PathBuf], photos: &[Photo]) -> Vec<Folder> {
     out
 }
 
-/// One line in the sidebar. Returns (clicked, remove clicked).
-fn side_row(
-    ui: &mut Ui,
-    name: &str,
-    count: usize,
-    depth: usize,
-    on: bool,
-    removable: bool,
-) -> (bool, bool) {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-    let p = ui.painter();
-    if on {
-        p.rect_filled(rect, 6.0, Color32::from_rgb(64, 44, 34));
-    } else if r.hovered() {
-        p.rect_filled(rect, 6.0, Color32::from_rgb(40, 37, 34));
+/// Most Linux desktops say whether they are light or dark only when asked over D-Bus.
+/// Windows tells the window by itself.
+fn follow_system(ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let answer = std::process::Command::new("busctl")
+                .args(["--user", "call", "org.freedesktop.portal.Desktop"])
+                .args(["/org/freedesktop/portal/desktop"])
+                .args(["org.freedesktop.portal.Settings", "Read", "ss"])
+                .args(["org.freedesktop.appearance", "color-scheme"])
+                .output();
+            // 1 means dark, 2 means light, 0 means no wish.
+            if answer.is_ok_and(|o| o.stdout.trim_ascii_end().ends_with(b" 2")) {
+                ctx.options_mut(|o| o.fallback_theme = egui::Theme::Light);
+                ctx.request_repaint();
+            }
+        });
     }
-    let left = rect.left() + 8.0 + depth.min(4) as f32 * 12.0;
-    let x_rect =
-        Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 22.0));
-    let on_x = removable && r.hover_pos().is_some_and(|m| x_rect.contains(m));
-    let right = if removable && r.hovered() {
-        let c = if on_x { TEXT } else { DIM };
-        let s = Stroke::new(1.5, c);
-        let (o, d) = (x_rect.center(), 4.0);
-        p.line_segment([o - vec2(d, d), o + vec2(d, d)], s);
-        p.line_segment([o + vec2(-d, d), o + vec2(d, -d)], s);
-        x_rect.left()
-    } else {
-        let t = p.text(
-            rect.right_center() - vec2(8.0, 0.0),
-            Align2::RIGHT_CENTER,
-            thousands(count),
-            FontId::proportional(12.0),
-            DIM,
-        );
-        t.left()
-    };
-    let color = if on { RUST } else { TEXT };
-    let g = one_line(ui, name, 14.0, color, (right - left - 6.0).max(20.0));
-    let y = rect.center().y - g.size().y / 2.0;
-    ui.painter().galley(pos2(left, y), g, TEXT);
-    let click = r.clicked();
-    if on_x {
-        r.on_hover_text("Remove from RustyPhotos. Files are kept.");
-    }
-    (click && !on_x, click && on_x)
-}
-
-fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|s| {
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = PANEL;
-        s.visuals.override_text_color = Some(TEXT);
-        s.visuals.selection.bg_fill = Color32::from_rgb(140, 66, 36);
-        s.visuals.selection.stroke.color = TEXT;
-        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(52, 48, 44);
-        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(68, 62, 56);
-        s.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(140, 66, 36);
-        s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.item_spacing = vec2(8.0, 6.0);
-    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
 }
 
 #[cfg(test)]
