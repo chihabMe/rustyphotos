@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::decode::{self, Pixels};
 use crate::meta::Photo;
 use crate::store::write_whole;
+use crate::video;
 
 pub const HEIGHT: u32 = 320;
 pub const WIDTH: u32 = 640;
@@ -32,19 +33,29 @@ impl From<&Photo> for Job {
     }
 }
 
+pub struct Done {
+    pub key: u128,
+    /// None when the file cannot be opened.
+    pub pixels: Option<Pixels>,
+    /// The tiny preview from inside the photo. The good one follows.
+    pub rough: bool,
+}
+
 #[derive(Default)]
 struct Queue {
     wanted: VecDeque<Job>,
     /// Everything else, prepared when there is nothing on screen to do.
     idle: VecDeque<Job>,
     busy: HashSet<u128>,
+    /// Photos whose rough preview was tried already.
+    rough: HashSet<u128>,
     idle_running: usize,
     quit: bool,
 }
 
 pub struct Thumbs {
     q: Arc<(Mutex<Queue>, Condvar)>,
-    pub done: Receiver<(u128, Option<Pixels>)>,
+    pub done: Receiver<Done>,
 }
 
 fn file(dir: &Path, key: u128) -> PathBuf {
@@ -60,7 +71,11 @@ pub fn get(dir: &Path, job: &Job) -> Option<(Pixels, bool)> {
     {
         return Some((p, false));
     }
-    let mut p = decode::load(&job.path, job.orientation, WIDTH, HEIGHT).ok()?;
+    let mut p = if video::is_video(&job.path) {
+        video::still(&job.path, WIDTH, HEIGHT)?
+    } else {
+        decode::load(&job.path, job.orientation, WIDTH, HEIGHT).ok()?
+    };
     flatten(&mut p);
     Some((p, true))
 }
@@ -133,22 +148,31 @@ impl Drop for Thumbs {
     }
 }
 
-fn work(
-    q: &(Mutex<Queue>, Condvar),
-    tx: &Sender<(u128, Option<Pixels>)>,
-    dir: &Path,
-    wake: &impl Fn(),
-) {
+#[derive(PartialEq)]
+enum Work {
+    Rough,
+    Good,
+    Idle,
+}
+
+fn work(q: &(Mutex<Queue>, Condvar), tx: &Sender<Done>, dir: &Path, wake: &impl Fn()) {
     loop {
-        let (job, idle) = {
+        let (job, what) = {
             let mut g = q.0.lock().unwrap();
             loop {
                 if g.quit {
                     return;
                 }
-                if let Some(j) = g.wanted.pop_front() {
+                // Fill the whole screen with rough previews before making good ones.
+                let next = g
+                    .wanted
+                    .iter()
+                    .position(|j| !g.rough.contains(&j.key))
+                    .unwrap_or(0);
+                if let Some(j) = g.wanted.remove(next) {
                     if g.busy.insert(j.key) {
-                        break (j, false);
+                        let first = g.rough.insert(j.key);
+                        break (j, if first { Work::Rough } else { Work::Good });
                     }
                     continue;
                 }
@@ -158,13 +182,37 @@ fn work(
                 {
                     if g.busy.insert(j.key) {
                         g.idle_running += 1;
-                        break (j, true);
+                        break (j, Work::Idle);
                     }
                     continue;
                 }
                 g = q.1.wait(g).unwrap();
             }
         };
+        let idle = what == Work::Idle;
+        if what == Work::Rough
+            && !file(dir, job.key).is_file()
+            && let Some(p) = decode::embedded(&job.path, job.orientation)
+        {
+            if tx
+                .send(Done {
+                    key: job.key,
+                    pixels: Some(p),
+                    rough: true,
+                })
+                .is_err()
+            {
+                return;
+            }
+            wake();
+            let mut g = q.0.lock().unwrap();
+            g.busy.remove(&job.key);
+            // The window may have asked for it again in the meantime.
+            if !g.wanted.iter().any(|j| j.key == job.key) {
+                g.wanted.push_back(job);
+            }
+            continue;
+        }
         let mut closed = false;
         if idle {
             if !file(dir, job.key).is_file()
@@ -177,7 +225,13 @@ fn work(
             // cannot ask for the same photo in between.
             let made = get(dir, &job);
             let keep = made.as_ref().filter(|m| m.1).map(|m| m.0.clone());
-            closed = tx.send((job.key, made.map(|m| m.0))).is_err();
+            closed = tx
+                .send(Done {
+                    key: job.key,
+                    pixels: made.map(|m| m.0),
+                    rough: false,
+                })
+                .is_err();
             wake();
             if let Some(p) = keep {
                 save(dir, job.key, &p);

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Mesh, Pos2, Rect, TextureHandle, Vec2, pos2, vec2};
 
 use rustyphotos::decode::{self, Pixels};
+use rustyphotos::video;
 
 pub struct Viewer {
     /// Position in the current layout.
@@ -154,12 +155,14 @@ impl Loader {
                         }
                         g.remove(0)
                     };
-                    let load = if r.full {
-                        decode::load
+                    let p = if video::is_video(&r.path) {
+                        video::still(&r.path, r.max.0.min(1920), r.max.1.min(1920))
+                            .ok_or_else(|| "no picture".to_owned())
+                    } else if r.full {
+                        decode::load(&r.path, r.orientation, r.max.0, r.max.1)
                     } else {
-                        decode::load_about
+                        decode::load_about(&r.path, r.orientation, r.max.0, r.max.1)
                     };
-                    let p = load(&r.path, r.orientation, r.max.0, r.max.1);
                     if tx.send((r, p)).is_err() {
                         return;
                     }

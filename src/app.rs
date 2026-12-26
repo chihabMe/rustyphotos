@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,12 @@ use eframe::egui::{
     Ui, epaint::RectShape, pos2, vec2,
 };
 
-use rustyphotos::decode::Pixels;
+use rustyphotos::import::{self, Report};
 use rustyphotos::layout::{self, GAP, HEADER, Layout};
 use rustyphotos::meta::{self, Photo, SortBy};
 use rustyphotos::scan::{self, Event};
 use rustyphotos::store::{Settings, Store};
-use rustyphotos::thumbs::{Job, Thumbs};
+use rustyphotos::thumbs::{Done, Job, Thumbs};
 
 use crate::probe::Probe;
 use crate::viewer::{self, HIDE_CONTROLS, Loader, Request, Viewer};
@@ -49,6 +49,15 @@ struct Thumb {
     tex: TextureHandle,
     bytes: usize,
     used: u64,
+    /// Tiny preview from inside the photo, to be replaced by a good one.
+    rough: bool,
+}
+
+struct Import {
+    from: PathBuf,
+    stop: Arc<AtomicBool>,
+    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    result: Receiver<Result<Report, String>>,
 }
 
 struct Folder {
@@ -81,7 +90,7 @@ pub struct App {
     thumbs: Thumbs,
     textures: HashMap<u128, Thumb>,
     texture_bytes: usize,
-    inbox: VecDeque<(u128, Option<Pixels>)>,
+    inbox: VecDeque<Done>,
     asked: HashSet<u128>,
     failed: HashSet<u128>,
     frame: u64,
@@ -98,7 +107,10 @@ pub struct App {
     loader: Loader,
     open_when_found: Option<PathBuf>,
     delete: Option<PathBuf>,
-    picked: Option<Receiver<Option<PathBuf>>>,
+    /// Answer of the folder window, and whether it is for importing.
+    picked: Option<(Receiver<Option<PathBuf>>, bool)>,
+    ask_import: Option<PathBuf>,
+    import: Option<Import>,
     toast: Option<(String, Instant)>,
     probe: Probe,
 }
@@ -164,6 +176,8 @@ impl App {
             open_when_found: open,
             delete: None,
             picked: None,
+            ask_import: None,
+            import: None,
             toast: None,
             probe,
         };
@@ -347,13 +361,14 @@ impl App {
         self.inbox.extend(self.thumbs.done.try_iter());
         // Uploading too many at once would make scrolling stutter.
         let t = Instant::now();
-        while let Some((key, p)) = self.inbox.pop_front() {
-            match p {
+        while let Some(Done { key, pixels, rough }) = self.inbox.pop_front() {
+            match pixels {
                 None => {
                     self.failed.insert(key);
                 }
                 // Scrolled past in the meantime. It is in the cache on disk now.
                 Some(_) if !self.asked.contains(&key) => {}
+                Some(_) if rough && self.textures.contains_key(&key) => {}
                 Some(p) => {
                     let bytes = p.data.len();
                     let tex = ctx.load_texture(
@@ -367,6 +382,7 @@ impl App {
                             tex,
                             bytes,
                             used: self.frame,
+                            rough,
                         },
                     ) {
                         self.texture_bytes -= old.bytes;
@@ -452,9 +468,15 @@ impl App {
                 }
             });
         ui.add_space(4.0);
-        if ui.button("Add folder").clicked() {
-            self.pick_folder(ui.ctx());
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Add folder").clicked() {
+                self.pick_folder(ui.ctx(), false);
+            }
+            let hint = "Copy new photos from a phone or memory card";
+            if ui.button("Import").on_hover_text(hint).clicked() && self.import.is_none() {
+                self.pick_folder(ui.ctx(), true);
+            }
+        });
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(12.0);
@@ -513,6 +535,17 @@ impl App {
     }
 
     fn status(&self) -> String {
+        if let Some(i) = &self.import {
+            let (done, all) = (&i.progress.0, &i.progress.1);
+            return match all.load(Ordering::Relaxed) {
+                0 => "Looking for new photos".into(),
+                n => format!(
+                    "Copying {} of {}",
+                    thousands(done.load(Ordering::Relaxed) + 1),
+                    thousands(n)
+                ),
+            };
+        }
         if self.events.is_some() && self.first_scan {
             return format!("Finding photos: {}", thousands(self.photos.len()));
         }
@@ -527,23 +560,31 @@ impl App {
         }
     }
 
-    fn pick_folder(&mut self, ctx: &egui::Context) {
+    fn pick_folder(&mut self, ctx: &egui::Context, import: bool) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let title = if import {
+            "Choose the memory card or phone folder"
+        } else {
+            "Add a photo folder"
+        };
         std::thread::spawn(move || {
-            let _ = tx.send(
-                rfd::FileDialog::new()
-                    .set_title("Add a photo folder")
-                    .pick_folder(),
-            );
+            let _ = tx.send(rfd::FileDialog::new().set_title(title).pick_folder());
             ctx.request_repaint();
         });
-        self.picked = Some(rx);
+        self.picked = Some((rx, import));
     }
 
     fn receive_folder(&mut self) {
-        let Some(rx) = &self.picked else { return };
+        let Some((rx, import)) = &self.picked else {
+            return;
+        };
+        let import = *import;
         match rx.try_recv() {
+            Ok(Some(dir)) if import => {
+                self.picked = None;
+                self.ask_import = Some(dir);
+            }
             Ok(Some(dir)) => {
                 self.picked = None;
                 if self.settings.folders.iter().any(|f| dir.starts_with(f)) {
@@ -560,6 +601,106 @@ impl App {
             }
             Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picked = None,
             Err(_) => {}
+        }
+    }
+
+    fn confirm_import(&mut self, ctx: &egui::Context) {
+        let Some(from) = self.ask_import.clone() else {
+            return;
+        };
+        let Some(into) = self.settings.folders.first().cloned() else {
+            self.ask_import = None;
+            self.say("Add a folder first. New photos are copied there.");
+            return;
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new("Copy new photos and videos?")
+                    .size(17.0)
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            for (what, path) in [("From", &from), ("To", &into)] {
+                let line = format!("{what}: {}", display(&path.to_string_lossy()));
+                ui.add(egui::Label::new(RichText::new(line).color(TEXT)).truncate());
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "They are sorted into folders by month. Photos you already have are \
+                     skipped, and nothing is deleted from the card.",
+                )
+                .color(DIM),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if pressed(ctx, &[Key::Escape]).is_some() {
+            answer = Some(false);
+        }
+        let Some(yes) = answer else { return };
+        self.ask_import = None;
+        if yes {
+            let (tx, result) = channel();
+            let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (p, s, c, f) = (progress.clone(), stop.clone(), ctx.clone(), from.clone());
+            std::thread::spawn(move || {
+                let r = import::import(&f, &into, &s, |done, all| {
+                    p.0.store(done, Ordering::Relaxed);
+                    p.1.store(all, Ordering::Relaxed);
+                });
+                let _ = tx.send(r.map_err(|e| e.to_string()));
+                c.request_repaint();
+            });
+            self.import = Some(Import {
+                from,
+                stop,
+                progress,
+                result,
+            });
+        }
+    }
+
+    fn receive_import(&mut self, ctx: &egui::Context) {
+        let Some(i) = &self.import else { return };
+        match i.result.try_recv() {
+            Ok(Ok(r)) => {
+                let mut s = match r.copied {
+                    0 => "No new photos found".to_owned(),
+                    1 => "Copied 1 new photo".to_owned(),
+                    n => format!("Copied {} new photos", thousands(n)),
+                };
+                if r.known > 0 {
+                    s += &format!(", {} were here already", thousands(r.known));
+                }
+                if let Some((path, why)) = r.failed.first() {
+                    let name = display(&path.file_name().unwrap_or_default().to_string_lossy());
+                    s += &format!(
+                        ". {} failed, first: {name} ({why})",
+                        thousands(r.failed.len())
+                    );
+                }
+                self.import = None;
+                self.say(s);
+                self.rescan();
+            }
+            Ok(Err(e)) => {
+                let from = display(&i.from.to_string_lossy());
+                self.import = None;
+                self.say(format!("Could not import from {from}: {e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.import = None,
+            Err(_) => ctx.request_repaint_after(Duration::from_millis(200)),
         }
     }
 
@@ -640,8 +781,13 @@ impl App {
 
         let mut hit = None;
         let mut missing = Vec::new();
-        let mut waiting = 0;
-        let queued: HashSet<u128> = self.inbox.iter().map(|(k, _)| *k).collect();
+        let (mut waiting, mut blank) = (0, 0_usize);
+        let queued: HashSet<u128> = self
+            .inbox
+            .iter()
+            .filter(|d| !d.rough)
+            .map(|d| d.key)
+            .collect();
         // Prepare photos before they appear, mostly in the direction of travel.
         let moved = view.top() - self.last_top;
         self.last_top = view.top();
@@ -659,10 +805,20 @@ impl App {
             for (pos, x, w) in self.layout.cells(&self.photos, row) {
                 let photo = &self.photos[self.layout.photo(pos)];
                 let key = photo.key();
-                match self.textures.get_mut(&key) {
-                    Some(t) => t.used = self.frame,
-                    None if self.failed.contains(&key) => {}
+                let good = match self.textures.get_mut(&key) {
+                    Some(t) => {
+                        t.used = self.frame;
+                        !t.rough
+                    }
                     None => {
+                        blank += usize::from(shown && !self.failed.contains(&key));
+                        false
+                    }
+                };
+                match good {
+                    true => {}
+                    false if self.failed.contains(&key) => {}
+                    false => {
                         waiting += usize::from(shown);
                         if !queued.contains(&key) {
                             let away = (view.top() - row.y - row.h).max(row.y - view.bottom());
@@ -684,15 +840,24 @@ impl App {
                     None => {
                         paint.rect_filled(r, 3.0, EMPTY);
                         if self.failed.contains(&key) {
-                            paint.text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                "cannot open",
-                                FontId::proportional(12.0),
-                                DIM,
-                            );
+                            let name = photo.path.file_name().unwrap_or_default();
+                            let name = display(&name.to_string_lossy());
+                            let g = one_line(ui, &name, 12.0, DIM, r.width() - 12.0);
+                            paint.galley(r.left_top() + vec2(8.0, 8.0), g, DIM);
+                            if !photo.is_video() {
+                                paint.text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    "cannot open",
+                                    FontId::proportional(12.0),
+                                    DIM,
+                                );
+                            }
                         }
                     }
+                }
+                if photo.is_video() {
+                    play_sign(paint, r.left_bottom() + vec2(20.0, -20.0), 12.0);
                 }
                 if mouse.is_some_and(|m| r.contains(m)) {
                     let line = Stroke::new(2.0, Color32::from_white_alpha(110));
@@ -710,7 +875,7 @@ impl App {
         missing.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.asked = missing.iter().map(|m| m.1.key).chain(queued).collect();
         self.thumbs.want(missing.into_iter().map(|m| m.1).collect());
-        self.probe.waiting = waiting;
+        (self.probe.waiting, self.probe.blank_now) = (waiting, blank);
         if waiting > 0 {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -801,7 +966,7 @@ impl App {
             ui.label(RichText::new("Add a folder. Your photos stay on this computer.").color(DIM));
             ui.add_space(14.0);
             if ui.button(RichText::new("Add folder").size(16.0)).clicked() {
-                self.pick_folder(ui.ctx());
+                self.pick_folder(ui.ctx(), false);
             }
         });
     }
@@ -955,7 +1120,7 @@ impl App {
             if (f - 1.0).abs() > 0.0001 {
                 v.zoom_at(area, m, f, max_zoom);
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && !photo.is_video() {
                 if v.zoom > 1.01 {
                     v.reset();
                 } else {
@@ -981,7 +1146,9 @@ impl App {
             t.used = self.frame;
             viewer::paint(&paint, &t.tex, r, v.turns);
         }
-        if let Some(e) = self.loader.errors.get(&key) {
+        if photo.is_video() {
+            play_sign(&paint, area.center(), 44.0);
+        } else if let Some(e) = self.loader.errors.get(&key) {
             paint.text(
                 area.center(),
                 Align2::CENTER_CENTER,
@@ -995,6 +1162,7 @@ impl App {
         let mut go: Option<usize> = None;
         let mut close = false;
         let mut slideshow = false;
+        let mut play = photo.is_video() && resp.clicked();
         let visible = v.last_move.elapsed() < HIDE_CONTROLS;
         if visible {
             let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - 52.0), area.max);
@@ -1082,7 +1250,11 @@ impl App {
                 v.reset();
             }
             slideshow |= hit(&[Key::S]);
-            close |= hit(&[Key::Escape, Key::Q, Key::Enter]);
+            close |= hit(&[Key::Escape, Key::Q]);
+            if hit(&[Key::Enter]) {
+                play |= photo.is_video();
+                close |= !photo.is_video();
+            }
             if hit(&[Key::Delete]) {
                 self.delete = Some(photo.path.clone());
             }
@@ -1095,7 +1267,11 @@ impl App {
             if self.delete.is_some() || go.is_some() {
                 v.slideshow = Some(now + wait);
             } else if now >= t {
-                let next = (v.pos + 1) % n;
+                // Videos are skipped, because nothing would move.
+                let next = (1..=n)
+                    .map(|i| (v.pos + i) % n)
+                    .find(|p| self.photo_at(*p).is_some_and(|p| !p.is_video()))
+                    .unwrap_or(v.pos);
                 let ready = self.photo_at(next).is_some_and(|p| {
                     let k = p.key();
                     self.loader.ready.contains_key(&k) || self.loader.errors.contains_key(&k)
@@ -1121,6 +1297,9 @@ impl App {
             ctx.request_repaint();
         }
         self.viewer = Some(v);
+        if play && let Err(e) = open::that_detached(&photo.path) {
+            self.say(format!("Could not start the video player: {e}"));
+        }
         if slideshow {
             self.toggle_slideshow(&ctx);
         }
@@ -1222,16 +1401,54 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wait for the photo being copied, so that no half file stays behind.
+        if let Some(i) = self.import.take() {
+            i.stop.store(true, Ordering::Relaxed);
+            let _ = i.result.recv_timeout(Duration::from_secs(30));
+        }
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let state = || {
+            let v = self.viewer.as_ref();
+            format!(
+                "photos={} offset={:.0} selected={:?} open={:?} zoom={:.2} pan={:.0},{:.0} \
+                 turns={} slideshow={} asking={} filter={:?} size={:.0}",
+                self.layout.order.len(),
+                self.offset,
+                self.selected,
+                v.map(|v| v.pos),
+                v.map_or(0.0, |v| v.zoom),
+                v.map_or(0.0, |v| v.pan.x),
+                v.map_or(0.0, |v| v.pan.y),
+                v.map_or(0, |v| v.turns),
+                v.is_some_and(|v| v.slideshow.is_some()),
+                self.delete.is_some() || self.ask_import.is_some(),
+                self.filter.as_ref().and_then(|f| f.file_name()),
+                self.settings.row_height,
+            )
+        };
+        self.probe.script(ctx, input, state);
+        if let Some(dir) = self.probe.import.take() {
+            self.ask_import = Some(dir);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let began = Instant::now();
         let ctx = ui.ctx().clone();
         self.frame += 1;
         self.receive_scan(&ctx);
         self.receive_folder();
+        self.receive_import(&ctx);
         self.receive_thumbs(&ctx);
 
-        let asking = self.delete.is_some();
+        let asking = self.delete.is_some() || self.ask_import.is_some();
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.rescan();
         }
@@ -1271,6 +1488,7 @@ impl eframe::App for App {
         }
         if asking {
             self.ask_delete(&ctx);
+            self.confirm_import(&ctx);
         } else if self.delete.is_some() {
             ctx.request_repaint();
         }
@@ -1352,6 +1570,25 @@ fn display(name: &str) -> String {
 
 fn turned(s: egui::Vec2, turns: u8) -> egui::Vec2 {
     if turns % 2 == 1 { vec2(s.y, s.x) } else { s }
+}
+
+/// Text cut off with dots when it does not fit.
+fn one_line(ui: &Ui, s: &str, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let font = FontId::proportional(size);
+    let mut job = egui::text::LayoutJob::simple_singleline(s.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+fn play_sign(paint: &egui::Painter, at: egui::Pos2, r: f32) {
+    paint.circle_filled(at, r, Color32::from_black_alpha(150));
+    let p = |x: f32, y: f32| at + vec2(x, y) * r;
+    let shape = vec![p(-0.3, -0.5), p(0.55, 0.0), p(-0.3, 0.5)];
+    paint.add(egui::Shape::convex_polygon(
+        shape,
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
 }
 
 /// 12345 as "12,345".
@@ -1443,13 +1680,8 @@ fn side_row(
         );
         t.left()
     };
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        name.to_owned(),
-        FontId::proportional(14.0),
-        if on { RUST } else { TEXT },
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left - 6.0).max(20.0));
-    let g = ui.painter().layout_job(job);
+    let color = if on { RUST } else { TEXT };
+    let g = one_line(ui, name, 14.0, color, (right - left - 6.0).max(20.0));
     let y = rect.center().y - g.size().y / 2.0;
     ui.painter().galley(pos2(left, y), g, TEXT);
     let click = r.clicked();

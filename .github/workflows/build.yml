@@ -9,24 +9,81 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            file: rustyphotos.exe
-            name: rustyphotos-windows-x64
-          - os: ubuntu-22.04
-            file: rustyphotos
-            name: rustyphotos-linux-x64
-    runs-on: ${{ matrix.os }}
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --features probe
+      - name: Use the program
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RUSTYPHOTOS_PROBE: log
+          RUSTYPHOTOS_SCRIPT: tests/windows.txt
+        run: |
+          mkdir -p shots card
+          cargo run --locked --example testdata -- photos 300
+          cp tests/files/*.heic photos/Phone/
+          cargo run --locked --features probe -- --data data photos 2>&1 | tee shots/log.txt
+          grep -q 'photos=301 ' shots/log.txt
+          grep -q 'opened: .* open=Some' shots/log.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-screenshots
+          path: shots
+      - run: cargo build --release --locked
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$version" installer\rustyphotos.iss
+          # Install it, check it, remove it.
+          Start-Process target\rustyphotos-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER','/DIR=C:\rp' -Wait
+          if (!(Test-Path C:\rp\rustyphotos.exe)) { throw 'not installed' }
+          Start-Process C:\rp\unins000.exe -ArgumentList '/VERYSILENT' -Wait
+          Start-Sleep 3
+          if (Test-Path C:\rp\rustyphotos.exe) { throw 'not removed' }
+          Get-Item target\rustyphotos-setup.exe, target\release\rustyphotos.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyphotos-windows
+          path: |
+            target/release/rustyphotos.exe
+            target/rustyphotos-setup.exe
+
+  linux:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - run: tar -C target/release -czf rustyphotos-linux-x64.tar.gz rustyphotos
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: target/release/${{ matrix.file }}
+          name: rustyphotos-linux
+          path: rustyphotos-linux-x64.tar.gz
+
+  # A version tag prepares a release. A person still has to publish it.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rustyphotos-*
+          merge-multiple: true
+          path: files
+      - run: |
+          cd files
+          mv target/release/rustyphotos.exe target/rustyphotos-setup.exe . 2>/dev/null || true
+          mv release/rustyphotos.exe . 2>/dev/null || true
+          sha256sum *.exe *.tar.gz | tee SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --title "RustyPhotos $GITHUB_REF_NAME" --generate-notes -R "$GITHUB_REPOSITORY" *.exe *.tar.gz SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

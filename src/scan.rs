@@ -28,8 +28,17 @@ fn skip_dir(name: &str) -> bool {
         || name == "node_modules"
 }
 
-/// Every photo file below `roots`, with size and modification time.
+/// Every photo and video below `roots`, with size and modification time.
 pub fn walk(roots: &[PathBuf], stop: &AtomicBool) -> Vec<(PathBuf, u64, i64)> {
+    walk_for(roots, stop, meta::is_media)
+}
+
+/// The same for files chosen by `want`.
+pub fn walk_for(
+    roots: &[PathBuf],
+    stop: &AtomicBool,
+    want: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, u64, i64)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for root in roots {
@@ -43,7 +52,7 @@ pub fn walk(roots: &[PathBuf], stop: &AtomicBool) -> Vec<(PathBuf, u64, i64)> {
             if stop.load(Ordering::Relaxed) {
                 return out;
             }
-            if !e.file_type().is_file() || !meta::is_photo(e.path()) {
+            if !e.file_type().is_file() || !want(e.path()) {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
@@ -120,7 +129,7 @@ pub fn scan(
 }
 
 /// A damaged file must never take the whole app down.
-fn read_safely(path: &Path, size: u64, mtime: i64) -> Photo {
+pub fn read_safely(path: &Path, size: u64, mtime: i64) -> Photo {
     std::panic::catch_unwind(|| meta::read(path, size, mtime)).unwrap_or_else(|_| Photo {
         path: path.to_owned(),
         size,

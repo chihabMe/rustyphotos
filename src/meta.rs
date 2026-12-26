@@ -1,7 +1,7 @@
 //! What we know about one photo, and how to read it from the file header.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDate};
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// File types shown in the gallery.
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
+    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "heic", "heif",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,10 @@ pub struct Photo {
 }
 
 impl Photo {
+    pub fn is_video(&self) -> bool {
+        crate::video::is_video(&self.path)
+    }
+
     pub fn readable(&self) -> bool {
         self.w > 0 && self.h > 0
     }
@@ -83,6 +87,11 @@ pub fn is_photo(path: &Path) -> bool {
         .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
+/// Photos and videos.
+pub fn is_media(path: &Path) -> bool {
+    is_photo(path) || crate::video::is_video(path)
+}
+
 /// Read size, date and rotation. Only touches the start of the file for most formats.
 pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
     let mut p = Photo {
@@ -95,21 +104,40 @@ pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
         h: 0,
         orientation: 1,
     };
-    let Some((w, h, tags)) = jpeg_header(path).or_else(|| other_header(path)) else {
+    if crate::video::is_video(path) {
+        let i = crate::video::info(path);
+        (p.w, p.h) = i.size.unwrap_or((1920, 1080));
+        p.taken = i.taken.map(local_seconds);
+        return p;
+    }
+    let Some(Header {
+        w,
+        h,
+        tags,
+        upright,
+    }) = jpeg_header(path)
+        .or_else(|| heic_header(path))
+        .or_else(|| other_header(path))
+    else {
         return p;
     };
     (p.w, p.h) = (w, h);
 
     if let Some(x) = tags {
-        p.taken = [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized]
-            .iter()
-            .find_map(|t| match &x.get_field(*t, exif::In::PRIMARY)?.value {
-                exif::Value::Ascii(v) => parse_exif_date(v.first()?),
-                _ => None,
-            });
-        if let Some(o) = x
-            .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-            .and_then(|f| f.value.get_uint(0))
+        p.taken = [
+            exif::Tag::DateTimeOriginal,
+            exif::Tag::DateTimeDigitized,
+            exif::Tag::DateTime,
+        ]
+        .iter()
+        .find_map(|t| match &x.get_field(*t, exif::In::PRIMARY)?.value {
+            exif::Value::Ascii(v) => parse_exif_date(v.first()?),
+            _ => None,
+        });
+        if !upright
+            && let Some(o) = x
+                .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
             && (1..=8).contains(&o)
         {
             p.orientation = o as u8;
@@ -121,7 +149,12 @@ pub fn read(path: &Path, size: u64, mtime: i64) -> Photo {
     p
 }
 
-type Header = (u32, u32, Option<exif::Exif>);
+struct Header {
+    w: u32,
+    h: u32,
+    tags: Option<exif::Exif>,
+    upright: bool,
+}
 
 /// Reads only the first few kilobytes, which is what makes the first scan fast.
 fn jpeg_header(path: &Path) -> Option<Header> {
@@ -131,7 +164,36 @@ fn jpeg_header(path: &Path) -> Option<Header> {
     let tags = d
         .exif_data()
         .and_then(|x| exif::Reader::new().read_raw(x.to_vec()).ok());
-    Some((i.width.into(), i.height.into(), tags))
+    Some(Header {
+        w: i.width.into(),
+        h: i.height.into(),
+        tags,
+        upright: false,
+    })
+}
+
+/// iPhone photos. Normally the file has its own rotation field, already included in the
+/// size, and the tags only repeat it. Some camera apps write nothing but the tags.
+fn heic_header(path: &Path) -> Option<Header> {
+    let mut start = [0; 12];
+    File::open(path).ok()?.read_exact(&mut start).ok()?;
+    if !crate::decode::is_heic(&start) {
+        return None;
+    }
+    let file = std::fs::read(path).ok()?;
+    let i = heic_decoder::probe(&file).ok()?;
+    let start = &file[..file.len().min(1 << 16)];
+    let rotated = start.windows(4).any(|w| w == b"irot" || w == b"imir");
+    let tags = heic_decoder::read_metadata(&file)
+        .ok()
+        .and_then(|m| m.exif)
+        .and_then(|x| exif::Reader::new().read_raw(x).ok());
+    Some(Header {
+        w: i.width as u32,
+        h: i.height as u32,
+        tags,
+        upright: rotated,
+    })
 }
 
 fn other_header(path: &Path) -> Option<Header> {
@@ -145,7 +207,12 @@ fn other_header(path: &Path) -> Option<Header> {
             .read_from_container(&mut BufReader::new(f))
             .ok()
     });
-    Some((w, h, tags))
+    Some(Header {
+        w,
+        h,
+        tags,
+        upright: false,
+    })
 }
 
 /// "2026:12:26 14:03:00" to wall-clock seconds. Cameras with an unset clock write zeros.

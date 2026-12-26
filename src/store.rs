@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::{Photo, SortBy};
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]

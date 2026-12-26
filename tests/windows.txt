@@ -1,0 +1,25 @@
+# Acted out on a real Windows desktop by GitHub Actions.
+wait 5000
+state start
+shot shots/1-gallery.png
+click 40 25
+wait 1500
+state opened
+shot shots/2-photo.png
+wheel 3
+wait 500
+state zoomed
+drag 50 50 65 60
+wait 300
+state dragged
+key Escape
+wait 400
+drag 98 5 98 60
+wait 1200
+state year-bar
+shot shots/3-year-bar.png
+import card
+wait 400
+shot shots/4-import.png
+key Escape
+quit

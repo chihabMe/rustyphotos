@@ -1,10 +1,12 @@
 //! Turning files into pixels. JPEGs are decoded at reduced size when that is enough,
 //! which is several times faster than decoding everything and shrinking afterwards.
 
+use std::io::BufRead;
 use std::path::Path;
 
 use fast_image_resize as fir;
 use fir::images::Image as FirImage;
+use image::ImageDecoder;
 
 /// 8-bit RGBA pixels, rotated the right way up.
 #[derive(Clone)]
@@ -36,6 +38,8 @@ struct Raw {
     h: u32,
     alpha: bool,
     data: Vec<u8>,
+    /// Colour profile stored in the file.
+    icc: Option<Vec<u8>>,
 }
 
 fn load_inner(
@@ -52,12 +56,44 @@ fn load_inner(
         (max_w, max_h)
     };
     let file = std::fs::read(path).map_err(|e| e.to_string())?;
-    let raw = match load_jpeg(&file, mw, mh) {
-        Some(p) => p,
-        None => load_any(&file)?,
+    let raw = if is_heic(&file) {
+        load_heic(&file)?
+    } else {
+        match load_jpeg(&file, mw, mh) {
+            Some(p) => p,
+            None => load_any(&file)?,
+        }
     };
     drop(file);
-    let raw = shrink(raw, mw, mh, slack)?;
+    let raw = to_srgb(shrink(raw, mw, mh, slack)?);
+    Ok(finish(raw, orientation))
+}
+
+/// The small preview that cameras and phones store inside the photo. It takes about a
+/// millisecond to read, so it can be shown until the good one is ready.
+pub fn embedded(path: &Path, orientation: u8) -> Option<Pixels> {
+    std::panic::catch_unwind(|| {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        if is_heic(file.fill_buf().ok()?) {
+            let small = point_at_preview(std::fs::read(path).ok()?)?;
+            let raw = to_srgb(load_heic(&small).ok()?);
+            return Some(finish(raw, orientation));
+        }
+        let mut d = jpeg_decoder::Decoder::new(file);
+        d.read_info().ok()?;
+        let x = exif::Reader::new().read_raw(d.exif_data()?.to_vec()).ok()?;
+        let at = |tag| x.get_field(tag, exif::In::THUMBNAIL)?.value.get_uint(0);
+        let start = at(exif::Tag::JPEGInterchangeFormat)? as usize;
+        let len = at(exif::Tag::JPEGInterchangeFormatLength)? as usize;
+        let small = x.buf().get(start..start.checked_add(len)?)?;
+        let raw = load_jpeg(small, 640, 640)?;
+        Some(finish(raw, orientation))
+    })
+    .ok()?
+}
+
+/// Adds the fourth channel and turns the picture upright.
+fn finish(raw: Raw, orientation: u8) -> Pixels {
     let data = if raw.alpha {
         raw.data
     } else {
@@ -67,14 +103,14 @@ fn load_inner(
         }
         d
     };
-    Ok(orient(
+    orient(
         Pixels {
             w: raw.w,
             h: raw.h,
             data,
         },
         orientation,
-    ))
+    )
 }
 
 fn fit(w: u32, h: u32, mw: u32, mh: u32) -> (u32, u32) {
@@ -103,18 +139,155 @@ fn load_jpeg(file: &[u8], mw: u32, mh: u32) -> Option<Raw> {
         h: h.into(),
         alpha: false,
         data,
+        icc: d.icc_profile(),
     })
 }
 
 fn load_any(file: &[u8]) -> Result<Raw, String> {
-    let img = image::load_from_memory(file).map_err(|e| e.to_string())?;
+    let mut d = image::ImageReader::new(std::io::Cursor::new(file))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    let icc = d.icc_profile().ok().flatten();
+    let img = image::DynamicImage::from_decoder(d).map_err(|e| e.to_string())?;
     let (w, h, alpha) = (img.width(), img.height(), img.color().has_alpha());
     let data = if alpha {
         img.into_rgba8().into_raw()
     } else {
         img.into_rgb8().into_raw()
     };
-    Ok(Raw { w, h, alpha, data })
+    Ok(Raw {
+        w,
+        h,
+        alpha,
+        data,
+        icc,
+    })
+}
+
+/// iPhone photos. `start` is the beginning of the file.
+pub fn is_heic(start: &[u8]) -> bool {
+    start.len() >= 12
+        && &start[4..8] == b"ftyp"
+        && [
+            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1",
+        ]
+        .iter()
+        .any(|b| start[8..12] == b[..])
+}
+
+fn load_heic(file: &[u8]) -> Result<Raw, String> {
+    let img = heic_decoder::decode(file).map_err(|e| e.to_string())?;
+    let icc = img.metadata.icc_profile.clone();
+    let (w, h, alpha) = (img.width as u32, img.height as u32, img.alpha.is_some());
+    let data = if alpha {
+        img.to_rgba8().map(|i| i.data)
+    } else {
+        img.to_rgb8().map(|i| i.data)
+    };
+    Ok(Raw {
+        w,
+        h,
+        alpha,
+        data: data.map_err(|e| e.to_string())?,
+        icc,
+    })
+}
+
+/// A HEIC file holds several pictures and names one of them as the main one. This
+/// changes that name, in memory only, to the small preview. None when there is none.
+fn point_at_preview(mut file: Vec<u8>) -> Option<Vec<u8>> {
+    // (name, start of contents, end) of every box between `at` and `end`
+    let boxes = |f: &[u8], mut at: usize, end: usize| {
+        let mut out = Vec::new();
+        while let Some(h) = f.get(at..at + 8)
+            && at + 8 <= end
+        {
+            let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+            if size < 8 || at + size > end {
+                break;
+            }
+            out.push(([h[4], h[5], h[6], h[7]], at + 8, at + size));
+            at += size;
+        }
+        out
+    };
+    let word = |f: &[u8], at: usize, wide: bool| -> Option<u32> {
+        Some(if wide {
+            u32::from_be_bytes(f.get(at..at + 4)?.try_into().ok()?)
+        } else {
+            u16::from_be_bytes(f.get(at..at + 2)?.try_into().ok()?).into()
+        })
+    };
+    let find = |list: &[([u8; 4], usize, usize)], name: &[u8; 4]| {
+        list.iter().find(|b| b.0 == *name).map(|b| (b.1, b.2))
+    };
+    let meta = find(&boxes(&file, 0, file.len()), b"meta")?;
+    let inside = boxes(&file, meta.0 + 4, meta.1);
+    let (pitm, refs) = (find(&inside, b"pitm")?, find(&inside, b"iref")?);
+    let wide = *file.get(pitm.0)? != 0;
+    let main = word(&file, pitm.0 + 4, wide)?;
+    let ref_wide = *file.get(refs.0)? != 0;
+    let step = if ref_wide { 4 } else { 2 };
+    // "picture `from` is a preview of picture `to`"
+    let from = boxes(&file, refs.0 + 4, refs.1)
+        .into_iter()
+        .find_map(|(name, at, _)| {
+            let to = word(&file, at + step + 2, ref_wide)?;
+            (name == *b"thmb" && to == main).then(|| word(&file, at, ref_wide))?
+        })?;
+    if wide {
+        file[pitm.0 + 4..pitm.0 + 8].copy_from_slice(&from.to_be_bytes());
+    } else {
+        let from = u16::try_from(from).ok()?;
+        file[pitm.0 + 4..pitm.0 + 6].copy_from_slice(&from.to_be_bytes());
+    }
+    Some(file)
+}
+
+/// iPhones save photos in a wider colour range than most screens expect.
+/// Without this step their colours look dull.
+fn to_srgb(mut p: Raw) -> Raw {
+    let Some(icc) = p.icc.take() else { return p };
+    let named = |s: &[u8]| icc.windows(s.len()).any(|w| w == s);
+    if named(b"sRGB") || named(b"s\0R\0G\0B") {
+        return p;
+    }
+    let layout = if p.alpha {
+        moxcms::Layout::Rgba
+    } else {
+        moxcms::Layout::Rgb
+    };
+    let mut out = vec![0; p.data.len()];
+    let done = moxcms::ColorProfile::new_from_slice(&icc)
+        .and_then(|from| {
+            let to = moxcms::ColorProfile::new_srgb();
+            from.create_transform_8bit(layout, &to, layout, Default::default())
+        })
+        .and_then(|t| t.transform(&p.data, &mut out));
+    // An unusable profile only means the colours stay as they are.
+    if done.is_ok() {
+        p.data = out;
+    }
+    p
+}
+
+/// Decode a picture that is already in memory.
+pub fn from_bytes(file: &[u8], max_w: u32, max_h: u32) -> Option<Pixels> {
+    let raw = shrink(load_any(file).ok()?, max_w, max_h, 1.0).ok()?;
+    Some(finish(raw, 1))
+}
+
+pub fn fit_within(p: Pixels, max_w: u32, max_h: u32) -> Option<Pixels> {
+    let raw = Raw {
+        w: p.w,
+        h: p.h,
+        alpha: true,
+        data: p.data,
+        icc: None,
+    };
+    Some(finish(shrink(raw, max_w, max_h, 1.0).ok()?, 1))
 }
 
 fn shrink(p: Raw, mw: u32, mh: u32, slack: f64) -> Result<Raw, String> {
@@ -127,7 +300,7 @@ fn shrink(p: Raw, mw: u32, mh: u32, slack: f64) -> Result<Raw, String> {
     } else {
         fir::PixelType::U8x3
     };
-    let alpha = p.alpha;
+    let (alpha, icc) = (p.alpha, p.icc);
     let src = FirImage::from_vec_u8(p.w, p.h, p.data, kind).map_err(|e| e.to_string())?;
     let mut dst = FirImage::new(w, h, kind);
     fir::Resizer::new()
@@ -143,6 +316,7 @@ fn shrink(p: Raw, mw: u32, mh: u32, slack: f64) -> Result<Raw, String> {
         h,
         alpha,
         data: dst.into_vec(),
+        icc,
     })
 }
 
