@@ -1,6 +1,6 @@
 [package]
 name = "rustyphotos"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "All your photos, by date. A fast, private photo gallery with no cloud and no account."
 license = "MIT"

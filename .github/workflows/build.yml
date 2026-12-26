@@ -41,6 +41,15 @@ jobs:
           name: windows-screenshots
           path: shots
       - run: cargo build --release --locked
+      - name: Needs nothing that a new computer lacks
+        shell: pwsh
+        run: |
+          # This machine has the Visual C++ files, most home computers do not. So look instead of trying.
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find '**\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $needs = & $dumpbin /nologo /dependents target\release\rustyphotos.exe | Select-String '^\s+(\S+\.dll)$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          $needs
+          if ($needs -notcontains 'KERNEL32.dll') { throw 'the list could not be read' }
+          if ($needs -match '^(vcruntime|msvcp|msvcr|concrt|vcomp|api-ms-win-crt)') { throw 'needs the Visual C++ files' }
       - name: Installer
         shell: pwsh
         run: |

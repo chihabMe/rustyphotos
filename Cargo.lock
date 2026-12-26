@@ -2631,7 +2631,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyphotos"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
  "chrono",
@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "rustyphotos-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "rustyphotos-smart"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "rten",
