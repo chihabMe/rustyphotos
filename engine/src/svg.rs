@@ -6,6 +6,9 @@ use resvg::{tiny_skia, usvg};
 
 use crate::pixels::Pixels;
 
+/// What the font inside the program calls itself.
+const OWN: &str = "Inter Variable";
+
 fn fonts() -> &'static usvg::FontdbResolver {
     static F: OnceLock<usvg::FontdbResolver> = OnceLock::new();
     // Reading all fonts takes a moment, so it waits until there is text.
@@ -16,6 +19,16 @@ fn fonts() -> &'static usvg::FontdbResolver {
             f.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
                 include_bytes!("../../assets/Inter.ttf").as_slice(),
             )));
+            // Some computers have no fonts of their own.
+            let any = usvg::fontdb::Query {
+                families: &[usvg::fontdb::Family::SansSerif],
+                ..Default::default()
+            };
+            if f.query(&any).is_none() {
+                f.set_sans_serif_family(OWN);
+                f.set_serif_family(OWN);
+                f.set_monospace_family(OWN);
+            }
             f
         })
     })

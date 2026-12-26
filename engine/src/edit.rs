@@ -522,7 +522,7 @@ fn svg(marks: &[Mark], to_result: &Affine, w: u32, h: u32) -> String {
                     r = r.and(write!(
                         s,
                         "<text x='{}' y='{y}' font-size='{width}' stroke='none' fill='{c}' \
-                         font-family='Inter, Segoe UI, Noto Sans, Noto Sans Arabic, sans-serif' \
+                         font-family='Inter Variable, Segoe UI, Noto Sans, Noto Sans Arabic, sans-serif' \
                          font-weight='600' xml:space='preserve'>{l}</text>",
                         a.0
                     ));
