@@ -53,6 +53,39 @@ jobs:
           Start-Sleep 3
           if (Test-Path C:\rp\rustyphotos.exe) { throw 'not removed' }
           Get-Item target\rustyphotos-setup.exe, target\release\rustyphotos.exe | Select-Object Name, Length
+      - name: Microsoft Store package
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          RUSTYPHOTOS_PROBE: log
+          RUSTYPHOTOS_SCRIPT: tests/store.txt
+        run: |
+          # First the version that can be acted out: install it the way the Store does, and use it.
+          target\debug\examples\testdata.exe few 60
+          Copy-Item tests\files\*.heic few\Phone
+          packaging\store\build.ps1 -Exe target\debug\rustyphotos.exe -Out target\store-test
+          reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f
+          Add-AppxPackage -Register target\store-test\app\AppxManifest.xml
+          $app = Get-AppxPackage RustyPhotos
+          $p = Start-Process "$env:LOCALAPPDATA\Microsoft\WindowsApps\rustyphotos.exe" -ArgumentList few -PassThru -RedirectStandardOutput shots\store.txt
+          if (!$p.WaitForExit(90000)) { throw 'still running' }
+          Get-Content shots\store.txt
+          if (!(Select-String 'start: photos=61 ' shots\store.txt -Quiet)) { throw 'photos not found' }
+          # Other programs have to see the converted photo, and Windows has to remember it.
+          $now = (Get-ItemProperty 'HKCU:\Control Panel\Desktop').Wallpaper
+          "background: $now"
+          if ($now -notlike '*\LocalCache\shared\*' -or !(Test-Path $now)) { throw 'background not set' }
+          Remove-AppxPackage $app
+          packaging\store\build.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-screenshots
+          path: shots/store*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyphotos-store
+          path: target/store/RustyPhotos.msix
       - uses: actions/upload-artifact@v4
         with:
           name: rustyphotos-windows

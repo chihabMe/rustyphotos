@@ -1,0 +1,16 @@
+# Acted out with the Microsoft Store package. The second photo is a HEIC file.
+wait 4000
+state start
+shot shots/store-1-gallery.png
+right 55 28
+wait 600
+click 64 72
+wait 3500
+shot shots/store-2-background.png
+right 28 28
+wait 600
+click 37 57.7
+wait 5000
+shot shots/store-3-share.png
+state shared
+quit

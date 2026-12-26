@@ -80,8 +80,34 @@ struct Index {
     photos: Vec<Photo>,
 }
 
+/// The folder Windows gives to an app from the Microsoft Store. Files such an app writes elsewhere in AppData
+/// are hidden from other programs, and printing or setting a background needs them to be seen.
+#[cfg(windows)]
+fn own_folder() -> Option<PathBuf> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: `len` is the size of `name`.
+    let r = unsafe {
+        GetCurrentPackageFamilyName(&mut len, Some(windows::core::PWSTR(name.as_mut_ptr())))
+    };
+    if r != ERROR_SUCCESS {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..(len as usize).saturating_sub(1)]);
+    Some(dirs::data_local_dir()?.join("Packages").join(name))
+}
+
 impl Store {
     pub fn system() -> Store {
+        #[cfg(windows)]
+        if let Some(own) = own_folder() {
+            return Store {
+                config: own.join("LocalState"),
+                cache: own.join("LocalCache"),
+            };
+        }
         let temp = std::env::temp_dir;
         Store {
             config: dirs::config_dir().unwrap_or_else(temp).join("rustyphotos"),

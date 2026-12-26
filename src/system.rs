@@ -366,6 +366,9 @@ mod imp {
     use windows::Storage::Streams::DataWriter;
     use windows::Storage::{IStorageItem, StorageFile};
     use windows::System::UserProfile::LockScreen;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{AgileReference, HSTRING, Interface, PCWSTR, w};
@@ -419,18 +422,20 @@ mod imp {
         }
     }
 
+    /// Not on the main thread.
     pub fn set_background(path: &Path) -> Result<(), String> {
         let path = HSTRING::from(path.as_os_str());
-        // SAFETY: Windows copies the path before the call returns.
+        // SAFETY: plain calls; COM stays ready on this thread until it ends.
         unsafe {
-            SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER,
-                0,
-                Some(path.as_ptr() as *mut _),
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            )
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // The Windows desktop does it itself. A setting written by an app from the Store would be private to
+            // that app, and gone after a restart.
+            let desktop: IDesktopWallpaper =
+                CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(said)?;
+            desktop
+                .SetWallpaper(PCWSTR::null(), PCWSTR(path.as_ptr()))
+                .map_err(said)
         }
-        .map_err(said)
     }
 
     pub fn set_lock_screen(path: &Path) -> Result<(), String> {
