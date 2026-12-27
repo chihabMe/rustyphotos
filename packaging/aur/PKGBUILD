@@ -1,6 +1,6 @@
 # Maintainer: chihabMe <https://github.com/chihabMe>
 pkgname=rustyphotos-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Fast, private photo gallery and editor. No cloud and no account'
 arch=('x86_64')
@@ -28,7 +28,7 @@ source=(
   'rustyphotos.desktop'
 )
 sha256sums=(
-  'cab0023cb77fa1f17681bac516d2833bc717905ef861dec5a63c6017ca7d77d1'
+  '6c05190b82030bdd149a60d51ebda076e69d5390425e36c5b96c31a41dcf7566'
   '95e8294e39d4ac8f75971e43c9eaadeaae342483c9d7f5d512feea95587a4645'
   'ad9f10dea23a2b517ce54e0d893aee107d6dee22c687d8313f43721209253f8d'
   '00ca49f9367da187ca22569804b0d23d0465ee290bfd0c37d2dd98931bab6466'
